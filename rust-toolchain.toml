@@ -4,8 +4,8 @@
 # invalidate every recorded measurement. Bumping this file is therefore a
 # deliberate act that ends with re-measuring that table.
 # Install on BOTH build hosts (Windows and the WSL dev box):
-#   rustup toolchain install 1.98.1
+#   rustup toolchain install 1.100.1
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
