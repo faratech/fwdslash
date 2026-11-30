@@ -23,7 +23,7 @@ CARGO_TOML = os.path.join(REPO, "Cargo.toml")
 
 IDENTITY_NAME = "32827MikeFara.fwdslash"
 PUBLISHER = "CN=ABDB6B3F-DF9E-447D-BC0E-4DA7BAFD14C4"
-PUBLISHER_DISPLAY_NAME = "WindowsForum.com"
+PUBLISHER_DISPLAY_NAME = "Fara Technologies LLC"
 
 # The shell payload the CLI's adapters copy out of the package at
 # `fwdslash integration <name> enable`. Keep in step with the payload lists in

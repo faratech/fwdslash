@@ -13,7 +13,7 @@ param(
     # PackageFamilyName is 32827MikeFara.fwdslash_t6j5qexy2jpp2.
     [string]$IdentityName = '32827MikeFara.fwdslash',
     [string]$Publisher = 'CN=ABDB6B3F-DF9E-447D-BC0E-4DA7BAFD14C4',
-    [string]$PublisherDisplayName = 'WindowsForum.com',
+    [string]$PublisherDisplayName = 'Fara Technologies LLC',
 
     # Local install testing only. Store submissions are uploaded unsigned and
     # Partner Center re-signs them.

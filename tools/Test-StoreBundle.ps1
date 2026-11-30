@@ -154,8 +154,8 @@ foreach ($package in $packages) {
 
     $publisherDisplayName = $manifest.SelectSingleNode(
         "/*[local-name()='Package']/*[local-name()='Properties']/*[local-name()='PublisherDisplayName']")
-    if (-not $publisherDisplayName -or $publisherDisplayName.InnerText -ne 'WindowsForum.com') {
-        throw "$($package.Name): PublisherDisplayName must be 'WindowsForum.com' for the Store listing."
+    if (-not $publisherDisplayName -or $publisherDisplayName.InnerText -cne 'Fara Technologies LLC') {
+        throw "$($package.Name): PublisherDisplayName must be 'Fara Technologies LLC' for the Store listing."
     }
 
     $capabilities = @($manifest.SelectNodes("//*[local-name()='Capability']") |

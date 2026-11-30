@@ -30,7 +30,7 @@ affect the execution-policy behaviour documented in `docs/compatibility.md`.
 |---|---|
 | `Package/Identity/Name` | `32827MikeFara.fwdslash` |
 | `Package/Identity/Publisher` | `CN=ABDB6B3F-DF9E-447D-BC0E-4DA7BAFD14C4` |
-| `Package/Properties/PublisherDisplayName` | `WindowsForum.com` |
+| `Package/Properties/PublisherDisplayName` | `Fara Technologies LLC` |
 | Package Family Name | `32827MikeFara.fwdslash_t6j5qexy2jpp2` |
 
 Note the publisher is the Partner Center GUID subject, **not** `CN=WindowsForum`
