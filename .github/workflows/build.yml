@@ -119,11 +119,10 @@ jobs:
         run: python -c "import tomllib; print('channel=' + tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          toolchain: ${{ steps.rust-version.outputs.channel }}
-          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
-          components: rustfmt,clippy
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.rust-version.outputs.channel }}
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -191,14 +190,11 @@ jobs:
         run: python -c "import tomllib; print('channel=' + tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          toolchain: ${{ steps.rust-version.outputs.channel }}
-          targets: x86_64-pc-windows-msvc
-          # rustfmt because windows-bindgen shells out to it to format its
-          # output, and does so silently: without it the regeneration below
-          # would "succeed" with unformatted bytes and report a false diff.
-          components: rustfmt
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.rust-version.outputs.channel }}
+        # windows-bindgen shells out to rustfmt during regeneration.
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
 
       # crates/fsw-cli/src/update/install_control.rs is committed windows-bindgen
       # output (docs/dependencies.md, "Adding a dependency", option 3).
