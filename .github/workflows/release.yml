@@ -91,10 +91,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$env:GITHUB_REF ($env:SOURCE_SHA) is not on main." }
           Write-Host "$env:GITHUB_REF ($env:SOURCE_SHA) is on main."
 
+      - name: Read the pinned Rust toolchain
+        id: rust-version
+        shell: bash
+        run: python -c "import tomllib; print('channel=' + tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@a2627de80e5819949c7e1c83ed99b29085fc9bc4 # 1.98.1 branch; toolchain set explicitly
         with:
-          toolchain: 1.98.1
+          toolchain: ${{ steps.rust-version.outputs.channel }}
           targets: aarch64-pc-windows-msvc,x86_64-pc-windows-msvc
 
       - name: Derive the package version and validate a tag, if present

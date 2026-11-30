@@ -390,9 +390,7 @@ mod imp {
         let key = settings_key_argument();
         // A missing key is not an error here: it means the real hive holds
         // nothing yet, so everything the merged view has gets mirrored.
-        reg_output(&["query", &key])
-            .map(|output| parse_reg_query(&output))
-            .unwrap_or_default()
+        reg_output(&["query", &key]).map_or_default(|output| parse_reg_query(&output))
     }
 
     fn write_package_hive(name: &str, value: &SettingValue) -> Result<(), u32> {

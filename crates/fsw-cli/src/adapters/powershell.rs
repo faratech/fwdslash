@@ -1971,10 +1971,10 @@ mod regression_tests {
         let (_, original_present) =
             stage_profile_recovery(&mut transaction).expect("production reinstall staging");
         assert!(original_present);
-        assert!(
+        assert_eq!(
             std::fs::read(transaction.state_staging.join("profile.original"))
-                .expect("empty original")
-                .is_empty()
+                .expect("empty original"),
+            [] as [u8; 0]
         );
         assert_eq!(
             std::fs::read(transaction.state_staging.join("profile.original-present"))

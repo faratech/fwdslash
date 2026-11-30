@@ -846,9 +846,10 @@ list of its behaviour.
 - **The health timer is adaptive.** 5 s only while a driver actually answers on
   the filter port; 60 s otherwise, which is the shipping configuration. The
   connect probe runs first and decides the interval; with no port the registry
-  enumeration and the kernel round-trip are skipped entirely, and the attempted
-  distribution list is recorded anyway (`ATTEMPTED_DISTRIBUTIONS`) so the
-  compare-only path can engage with no driver present. The same tick doubles as
+  enumeration, namespace preflight and mapping publication are skipped entirely,
+  including forced refreshes. With a port, namespace preflight still runs before
+  every publication decision; unchanged accepted mappings skip the send. Only
+  accepted mappings are cached, and disconnect clears that cache. The same tick doubles as
   the tray-icon retry and as a hook **re-arm** (`UnhookWindowsHookEx` +
   `SetWindowsHookExW`, keeping the incumbent if the replacement fails, logging
   `event=hook_rearmed`), spaced at 60 s independently of the tick interval.

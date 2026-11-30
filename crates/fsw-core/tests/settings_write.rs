@@ -148,15 +148,24 @@ fn a_missing_key_parses_as_nothing() {
     // What reg.exe prints (on stderr, and nothing on stdout) for a key that
     // is not there; the parser must not invent a value from the error text.
     let output = "ERROR: The system was unable to find the specified registry key or value.\r\n";
-    assert!(parse_reg_query(output).is_empty());
-    assert!(parse_reg_query("").is_empty());
+    assert_eq!(
+        parse_reg_query(output),
+        [] as [(std::string::String, fsw_core::settings_write::RawSetting); 0]
+    );
+    assert_eq!(
+        parse_reg_query(""),
+        [] as [(std::string::String, fsw_core::settings_write::RawSetting); 0]
+    );
 }
 
 #[test]
 fn key_and_subkey_lines_are_not_values() {
     let output = "\r\nHKEY_CURRENT_USER\\Software\\ForwardSlashWindows\\Settings\r\n\
         HKEY_CURRENT_USER\\Software\\ForwardSlashWindows\\Settings\\Sub\r\n";
-    assert!(parse_reg_query(output).is_empty());
+    assert_eq!(
+        parse_reg_query(output),
+        [] as [(std::string::String, fsw_core::settings_write::RawSetting); 0]
+    );
 }
 
 #[test]
@@ -251,7 +260,7 @@ fn agreeing_hives_need_no_writes() {
     let real = parse_reg_query(
         "    Disabled    REG_DWORD    0x0\r\n    BareSlashMode    REG_DWORD    0x1\r\n",
     );
-    assert!(sync_plan(&merged, &real).is_empty());
+    assert_eq!(sync_plan(&merged, &real), [] as [&str; 0]);
 }
 
 #[test]
@@ -266,7 +275,7 @@ fn value_names_compare_case_insensitively() {
     // The registry's own rule: `bareslashmode` is the same value.
     let merged = vec![(FSW_BARE_SLASH_MODE_VALUE, SettingValue::Dword(1))];
     let real = parse_reg_query("    bareslashmode    REG_DWORD    0x1\r\n");
-    assert!(sync_plan(&merged, &real).is_empty());
+    assert_eq!(sync_plan(&merged, &real), [] as [&str; 0]);
 }
 
 #[test]
@@ -277,7 +286,7 @@ fn a_real_hive_only_value_is_never_deleted() {
     let real = parse_reg_query(
         "    Disabled    REG_DWORD    0x0\r\n    BareSlashRoot    REG_SZ    C:\\code\r\n",
     );
-    assert!(sync_plan(&merged, &real).is_empty());
+    assert_eq!(sync_plan(&merged, &real), [] as [&str; 0]);
 }
 
 #[test]
@@ -295,7 +304,7 @@ fn an_empty_real_hive_mirrors_everything() {
 #[test]
 fn nothing_merged_means_nothing_to_do() {
     let real = parse_reg_query(REAL_HIVE_SAMPLE);
-    assert!(sync_plan(&[], &real).is_empty());
+    assert_eq!(sync_plan(&[], &real), [] as [&str; 0]);
 }
 
 // ---------------------------------------------------------------------------

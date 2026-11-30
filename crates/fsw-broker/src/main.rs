@@ -1005,15 +1005,10 @@ fn focused_belongs_to_surface(focused: &IUIAutomationElement, surface: &TrustedS
 }
 
 fn is_browser_address_bar(focused: &IUIAutomationElement) -> bool {
-    let name = unsafe { focused.CurrentName() }
-        .map(|value| value.to_string())
-        .unwrap_or_default();
-    let id = unsafe { focused.CurrentAutomationId() }
-        .map(|value| value.to_string())
-        .unwrap_or_default();
-    let accelerator = unsafe { focused.CurrentAcceleratorKey() }
-        .map(|value| value.to_string())
-        .unwrap_or_default();
+    let name = unsafe { focused.CurrentName() }.map_or_default(|value| value.to_string());
+    let id = unsafe { focused.CurrentAutomationId() }.map_or_default(|value| value.to_string());
+    let accelerator =
+        unsafe { focused.CurrentAcceleratorKey() }.map_or_default(|value| value.to_string());
     let (stable, named) = address_identity(&name, &id, &accelerator);
     if !stable && !named {
         return false;
@@ -1787,10 +1782,6 @@ fn process_enter_hwnd(foreground: HWND, generation: u64) {
 
 /// Runs on the worker, keeping cross-process UIA and WSL I/O off the hook.
 fn process_enter_request(surface: &TrustedSurface, generation: u64) {
-    if surface.kind == SurfaceKind::Browser {
-        process_browser_enter_request(surface, generation);
-        return;
-    }
     if !surface_is_current(surface) {
         log_diagnostic("event=enter_dropped_foreground_changed");
         return;
@@ -1800,6 +1791,12 @@ fn process_enter_request(surface: &TrustedSurface, generation: u64) {
         // return the keystroke: the hook has already swallowed it (issue #122).
         log_diagnostic("event=enter_replayed_paused");
         replay_enter_for_window(surface.foreground, generation);
+        return;
+    }
+    // Browser requests were admitted by the same hook and must honor a pause
+    // that arrived while queued, before entering their UIA capture loop.
+    if surface.kind == SurfaceKind::Browser {
+        process_browser_enter_request(surface, generation);
         return;
     }
     let Some(automation) = AUTOMATION.with_borrow(Option::clone) else {
@@ -2140,14 +2137,6 @@ struct FilterMappings {
 
 static PUBLISHED_MAPPINGS: Mutex<Option<FilterMappings>> = Mutex::new(None);
 
-/// The list most recently enumerated for publication, accepted or not.
-///
-/// `PUBLISHED_MAPPINGS` alone can never short-circuit anything while no
-/// driver is loaded — the shipping configuration — because it is only written
-/// after a successful `FilterSendMessage`. Recording the attempt is what makes
-/// the compare-only path engage with the port absent.
-static ATTEMPTED_MAPPINGS: Mutex<Option<FilterMappings>> = Mutex::new(None);
-
 /// Opens the filter port if it is not open already. Returns whether a port is
 /// available afterwards.
 fn ensure_filter_port() -> bool {
@@ -2346,6 +2335,14 @@ fn filter_mapping_message(mappings: &FilterMappings, generation: u64) -> Option<
 }
 
 fn publish_filter_mappings(force: bool) {
+    // With no driver, no namespace or registry inspection can be published.
+    // Connecting only pings the protocol; validate the namespace below before
+    // sending any mappings, including on an already-open connection.
+    let connected = ensure_filter_port();
+    if !connected {
+        set_health_interval(false);
+        return;
+    }
     let Some(volume_name) = guarded_driver_volume() else {
         // GUI subsystem: `eprintln!` went nowhere, and the health timer
         // repeated it every tick. One category-only line per process, and
@@ -2358,22 +2355,9 @@ fn publish_filter_mappings(force: bool) {
         // remain active after a later health-timer check.
         disconnect_filter();
         set_health_interval(false);
-        if let Ok(mut published) = PUBLISHED_MAPPINGS.lock() {
-            *published = None;
-        }
         return;
     };
-
-    // The connect attempt comes first: whether anything is listening decides
-    // both the tick interval and whether enumerating Lxss buys anything.
-    let connected = ensure_filter_port();
-    set_health_interval(connected);
-    if !connected && !force {
-        // Idle tick with no driver. The registry read, the sort and the
-        // kernel round-trip would all be discarded; only the probe above is
-        // worth doing.
-        return;
-    }
+    set_health_interval(true);
 
     let distributions = if PAUSED.load(Ordering::Relaxed) {
         Vec::new()
@@ -2393,27 +2377,9 @@ fn publish_filter_mappings(force: bool) {
         volume_name,
         distributions,
     };
-    let unchanged = match ATTEMPTED_MAPPINGS.lock() {
-        Ok(mut attempted) => {
-            let same = attempted.as_ref() == Some(&mappings);
-            if !same {
-                *attempted = Some(mappings.clone());
-            }
-            same
-        }
-        Err(_) => false,
-    };
-
-    if !connected {
-        // A forced publish with no driver: the attempt is recorded, and there
-        // is nobody to send it to.
-        return;
-    }
-
     // Nothing changed and nobody asked for a resend, so skip the kernel
     // round-trip.
     if !force
-        && unchanged
         && PUBLISHED_MAPPINGS
             .lock()
             .is_ok_and(|published| published.as_ref() == Some(&mappings))

@@ -51,7 +51,7 @@ fn unnamed_attempt_is_stamped_only_at_admission_and_refusals_restore_it() {
             }),
             Ok(())
         );
-        assert!(writes.is_empty());
+        assert_eq!(writes, [] as [std::option::Option<u64>; 0]);
         assert_eq!(
             attempt.start_with(100, |stamp| {
                 writes.push(stamp);

@@ -13,6 +13,19 @@ re-measuring it is required whenever `rust-toolchain.toml` moves.
 
 ## Current baseline
 
+Measured 2026-11-30 at version 0.1.2 with Rust/Cargo 1.100.1 (LLVM 23.1.5),
+the workspace release profile and both MSVC target configurations unchanged.
+Built on Windows ARM64; the x64 artifacts are cross-built. See
+[the audit](audit-2026-11-30.md) for measurements and validation limits.
+
+| Artifact | ARM64 | x64 |
+|---|---:|---:|
+| `fswbroker.exe` | 400,896 | 410,112 |
+| `fwdslash.exe` | 585,728 | 623,616 |
+| `fswsettings.exe` | 1,537,536 | 1,559,552 |
+
+## Historical baseline (0.0.8)
+
 Measured 2026-09-06 at version 0.0.8, on the Windows dev host at the pinned
 toolchain, with:
 
