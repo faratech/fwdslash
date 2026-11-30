@@ -2,7 +2,7 @@
 
 ## Supported version
 
-The project is pre-release. Only the current `main` branch and version `0.1.3`
+The project is pre-release. Only the current `main` branch and version `0.1.4`
 receive security fixes.
 
 ## Reporting a vulnerability
