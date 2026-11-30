@@ -17,21 +17,22 @@
 #
 # Before anything is uploaded, the downloaded bundle must match the build
 # provenance attestation release.yml made for that tag: release assets are
-# mutable, and Partner Center re-signs whatever it is given. The job runs only
-# from main, in the `store` environment, which is where the secrets belong.
+# mutable, and Partner Center re-signs whatever it is given.
 #
-# Required secrets (the `store` environment; Settings > Environments):
+# The trust boundary is the `store` environment, not this file: its deployment
+# policy admits only `main`, it requires a reviewer's approval, and it is the
+# only place the Store secrets exist. A branch can edit the `refs/heads/main`
+# check below away; it cannot change the environment. The check stays as an
+# early, readable failure.
+#
+# Required secrets (the `store` environment only; Settings > Environments):
 #   STORE_TENANT_ID / STORE_CLIENT_ID / STORE_CLIENT_SECRET — the Azure AD
 #     application associated with the Partner Center account (Account
 #     settings > User management > Azure AD applications, Manager role).
-#   AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET — fallback used
-#     when the STORE_* secrets above are not set. This is the Trusted Signing
-#     service principal, which is a DIFFERENT identity and is not guaranteed
-#     to be associated with Partner Center — run 33955525282 failed at the
-#     upload step because it wasn't ("Could not retrieve your application.
-#     Please make sure you have the correct AppId." with a correct AppId; the
-#     real cause was an HTTP 401 "Identity cannot be authorized" from
-#     manage.devcenter.microsoft.com). See docs/store-submission.md §1a.
+#     There is deliberately no fallback to the Trusted Signing AZURE_* trio:
+#     those exist only in the `release` environment and must not be copied
+#     here. docs/store-submission.md §1a has the "Could not retrieve your
+#     application" failure an unassociated app produces.
 #   STORE_SELLER_ID — the Partner Center seller ID (Account settings >
 #     Organization profile > Legal info). Not the Store ID; this one is not
 #     public, which is why it is a secret and not a workflow constant.
@@ -88,11 +89,10 @@ jobs:
       # every later call 401s with an opaque message.
       - name: Check the Store credentials are configured
         env:
-          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID || secrets.AZURE_TENANT_ID }}
-          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
-          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET || secrets.AZURE_CLIENT_SECRET }}
+          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
           STORE_SELLER_ID: ${{ secrets.STORE_SELLER_ID }}
-          CREDENTIAL_SOURCE: ${{ secrets.STORE_TENANT_ID && 'STORE_*' || 'AZURE_* fallback' }}
         run: |
           $missing = @()
           foreach ($name in 'STORE_TENANT_ID', 'STORE_CLIENT_ID', 'STORE_CLIENT_SECRET', 'STORE_SELLER_ID') {
@@ -100,9 +100,9 @@ jobs:
           }
           if ($missing.Count -gt 0) {
               $names = $missing -join ', '
-              throw "Missing repository secret(s) (resolved credential source: $env:CREDENTIAL_SOURCE): $names. Add dedicated STORE_TENANT_ID/STORE_CLIENT_ID/STORE_CLIENT_SECRET secrets, or rely on the AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET fallback, under Settings > Secrets and variables > Actions. STORE_SELLER_ID is the Partner Center seller ID from Account settings > Organization profile > Legal info. Whichever identity is used, its Azure AD app must also be associated with the Partner Center account (Account settings > User management > Azure AD applications, Manager role) or the upload step will fail later with 'Could not retrieve your application' even though the AppId is correct."
+              throw "Missing secret(s) in the store environment: $names. Set them under Settings > Environments > store. STORE_SELLER_ID is the Partner Center seller ID from Account settings > Organization profile > Legal info. The STORE_* app must be associated with the Partner Center account (Account settings > User management > Azure AD applications, Manager role) or the upload step fails later with 'Could not retrieve your application' even though the AppId is correct."
           }
-          Write-Host "Store credentials are present (resolved credential source: $env:CREDENTIAL_SOURCE)."
+          Write-Host "Store credentials are present."
 
       # Deliberately no actions/checkout: msstore CLI probes the working
       # directory for a project to infer the app from, and a repository full of
@@ -170,9 +170,9 @@ jobs:
 
       - name: Configure Store credentials
         env:
-          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID || secrets.AZURE_TENANT_ID }}
-          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
-          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET || secrets.AZURE_CLIENT_SECRET }}
+          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
           STORE_SELLER_ID: ${{ secrets.STORE_SELLER_ID }}
         run: |
           msstore reconfigure `
@@ -272,7 +272,7 @@ jobs:
             }
           }
           if (-not $succeeded) {
-            throw "msstore publish --noCommit failed after $maxAttempts attempts. If this keeps happening, a pending submission on Partner Center is likely stuck (undeletable via API) and needs to be cancelled — run check-store-submission.yml with cancel_submission, or cancel it from the Store portal — before retrying. If the error is 'Could not retrieve your application. Please make sure you have the correct AppId.', the AppId is very likely fine: msstore prints that same message when Partner Center's submission API rejects the credentials outright with HTTP 401 'Identity cannot be authorized', i.e. the Azure AD app behind the tenant/client ID in use is not associated with this Partner Center account at all. Fix it by adding that Azure AD application under Partner Center > Account settings > User management > Azure AD applications with the Manager role, in the tenant linked to the account — or configure dedicated STORE_TENANT_ID/STORE_CLIENT_ID/STORE_CLIENT_SECRET secrets for an app that is already associated, so this workflow stops relying on the Trusted Signing app's identity."
+            throw "msstore publish --noCommit failed after $maxAttempts attempts. If this keeps happening, a pending submission on Partner Center is likely stuck (undeletable via API) and needs to be cancelled — run check-store-submission.yml with cancel_submission, or cancel it from the Store portal — before retrying. If the error is 'Could not retrieve your application. Please make sure you have the correct AppId.', the AppId is very likely fine: msstore prints that same message when Partner Center's submission API rejects the credentials outright with HTTP 401 'Identity cannot be authorized', i.e. the Azure AD app behind the tenant/client ID in use is not associated with this Partner Center account at all. Fix it by adding that Azure AD application under Partner Center > Account settings > User management > Azure AD applications with the Manager role, in the tenant linked to the account — or point the store environment's STORE_TENANT_ID/STORE_CLIENT_ID/STORE_CLIENT_SECRET at an app that is already associated."
           }
 
       - name: Set release notes on draft submission

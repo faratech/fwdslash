@@ -87,26 +87,26 @@ and validates the Store bundle and uploads it as a workflow artifact, but
 creates no release and dispatches no publish — the Store job is gated on the
 same condition as the release step.
 
-### Secrets
+### Secrets and environments
 
-Names only; the values live in Settings > Secrets and variables > Actions.
+Names only. Every secret lives in a **GitHub environment**, never at
+repository level, because a repository-level secret is readable by any
+workflow on any branch or tag, including one that edits away the in-file
+"must be on main" checks.
 
-| Secret | Used by | What it is |
-|---|---|---|
-| `STORE_TENANT_ID` | publish-to-store, check-store-submission | The Azure AD tenant of an app registration **associated with the Partner Center account**. Preferred over the `AZURE_*` fallback below — optional, but see the failure signature further down for why it may be required. |
-| `STORE_CLIENT_ID` | same | Same application. |
-| `STORE_CLIENT_SECRET` | same | Same application. |
-| `AZURE_TENANT_ID` | release, publish-to-store (fallback), check-store-submission (fallback) | The Azure AD tenant of the Trusted Signing service principal. Already present, and used by `release.yml` regardless. Both workflows fall back to this trio when `STORE_*` is not set — but it is a **different identity** than the Store one and is not guaranteed to be associated with Partner Center; see below. |
-| `AZURE_CLIENT_ID` | same | Same application. |
-| `AZURE_CLIENT_SECRET` | same | Same application. |
-| `STORE_SELLER_ID` | publish-to-store | The Partner Center **seller ID** (Account settings > Organization profile > Legal info). Not the Store ID, and not public. |
+| Environment | Deployment policy | Reviewer | Secrets | Used by |
+|---|---|---|---|---|
+| `release` | tags `v*`, branch `main` | required | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`: the Trusted Signing service principal | release |
+| `store` | branch `main` | required | `STORE_TENANT_ID`, `STORE_CLIENT_ID`, `STORE_CLIENT_SECRET`: an app registration **associated with the Partner Center account**; `STORE_SELLER_ID`: the Partner Center seller ID (Account settings > Organization profile > Legal info, not public) | publish-to-store, check-store-submission |
 
-Both workflows resolve credentials the same way, expressed once per value:
-`${{ secrets.STORE_TENANT_ID || secrets.AZURE_TENANT_ID }}` (and the same
-pattern for client ID / client secret). The "Check the Store credentials are
-configured" step in `publish-to-store.yml`, and the equivalent check in
-`check-store-submission.yml`, log which side of the `||` resolved — the literal
-words `STORE_*` or `AZURE_* fallback` — never a secret value.
+The Store workflows have **no fallback** to the `AZURE_*` signing identity:
+the `store` environment does not hold it, and copying it there would widen
+who can reach the signing key. Two rulesets back this up. `release-tags`
+limits creating, moving or deleting `v*` tags to repository admins, and
+`main-branch` blocks force-pushes and deletion of `main`.
+
+A release therefore needs two approvals: the `release` job on the tag push,
+then the dispatched Store run.
 
 The Store ID `9P51CM0MTMK2` is public (it is in the README and the Store URL),
 so it is a workflow `env:` constant, not a secret.
@@ -128,7 +128,7 @@ be authorized"**. The app simply isn't associated with this Partner Center
 account; msstore's CLI turns that 401 into the generic AppId message, which is
 misleading. (The sibling repo `faratech/wfdiag` uses a *different* Azure AD app
 for its Store submission under the same `AZURE_*` secret names, which is how
-this went unnoticed — the fallback here mirrors that split.)
+this went unnoticed.)
 
 The fix is one of:
 
@@ -136,9 +136,8 @@ The fix is one of:
   in use) under Partner Center > **Account settings > User management > Azure
   AD applications**, with the **Manager** role, in the tenant that is linked to
   the account — not just the tenant that owns Trusted Signing.
-- Or configure dedicated `STORE_TENANT_ID` / `STORE_CLIENT_ID` /
-  `STORE_CLIENT_SECRET` secrets for an app that is already associated, so
-  publishing stops depending on the Trusted Signing app's identity at all.
+- Or point the `store` environment's `STORE_TENANT_ID` / `STORE_CLIENT_ID` /
+  `STORE_CLIENT_SECRET` at an app that is already associated.
 
 Once fixed, re-run the same release rather than re-tagging:
 

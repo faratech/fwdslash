@@ -421,8 +421,9 @@ suffix is load-bearing: `Install-fwdslash.ps1` and `extract_bundle_url` in
 `crates/fsw-core/src/update.rs` both skip it so the unsigned bundle is never
 mistaken for the installable one. `check-store-submission.yml` inspects or
 cancels a stuck Partner Center submission. `docs/store-submission.md` §1a has
-the flow, the secret names (`STORE_SELLER_ID` is the one not yet set) and the
-manual-publish recipe.
+the flow, the per-environment secret names (`release` holds signing, `store`
+holds Partner Center; nothing is repository-level) and the manual-publish
+recipe.
 
 ### Shell adapters
 

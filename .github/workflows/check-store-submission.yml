@@ -12,14 +12,14 @@
 # given ID as the active pending submission, so it can never delete the live
 # listing.
 #
-# Runs only from main, in the `store` environment, which is where the
-# secrets belong.
+# Runs in the `store` environment, whose deployment policy admits only main
+# and requires a reviewer's approval; that environment is the only place the
+# secrets exist.
 #
-# Required secrets (the `store` environment; Settings > Environments):
-#   STORE_TENANT_ID / STORE_CLIENT_ID / STORE_CLIENT_SECRET, falling back to
-#   AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET — the same pair
-#   publish-to-store.yml resolves, in the same order. Whichever one is used,
-#   its Azure AD app must be associated with the Partner Center account
+# Required secrets (the `store` environment only; Settings > Environments):
+#   STORE_TENANT_ID / STORE_CLIENT_ID / STORE_CLIENT_SECRET — the same app
+#   publish-to-store.yml uses, with no fallback to the signing identity. Its
+#   Azure AD app must be associated with the Partner Center account
 #   (Account settings > User management > Azure AD applications, Manager
 #   role) or every call below 401s with "Identity cannot be authorized" —
 #   see docs/store-submission.md §1a. STORE_SELLER_ID is not needed here; the
@@ -64,20 +64,18 @@ jobs:
           APP_ID: ${{ github.event.inputs.app_id }}
           SUBMISSION_ID: ${{ github.event.inputs.submission_id }}
           CANCEL_SUBMISSION: ${{ github.event.inputs.cancel_submission }}
-          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID || secrets.AZURE_TENANT_ID }}
-          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
-          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET || secrets.AZURE_CLIENT_SECRET }}
-          CREDENTIAL_SOURCE: ${{ secrets.STORE_TENANT_ID && 'STORE_*' || 'AZURE_* fallback' }}
+          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
 
           for name in STORE_TENANT_ID STORE_CLIENT_ID STORE_CLIENT_SECRET; do
             if [ -z "${!name}" ]; then
-              echo "::error::Missing Store credentials (resolved credential source: $CREDENTIAL_SOURCE): $name is empty. See docs/store-submission.md §1a."
+              echo "::error::Missing Store credentials: $name is empty in the store environment. See docs/store-submission.md §1a."
               exit 1
             fi
           done
-          echo "Resolved credential source: $CREDENTIAL_SOURCE"
 
           token_response="$(curl -sS -X POST \
             "https://login.microsoftonline.com/${STORE_TENANT_ID}/oauth2/token" \

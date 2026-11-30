@@ -21,16 +21,20 @@
 # something a user installs) and, once the release exists, the `publish-to-store`
 # job dispatches `publish-to-store.yml` to upload it.
 #
-# Only code on main reaches the signing steps: a tag must point at a commit on
-# main, and a manual run must start from main or from such a tag. The job runs
-# in the `release` environment, which is where the signing secrets belong.
+# The trust boundary for signing is the `release` environment, not this file.
+# Its deployment policy admits only `v*` tags and `main`, it requires a
+# reviewer's approval, and it is the only place the signing secrets exist
+# (there are no repository-level copies). `v*` tags are further limited to
+# repository admins by the `release-tags` ruleset. The "Require a release
+# source on main" step below still checks that the commit is on main, but a
+# ref can edit its own copy of that step, so it is an early failure, not the
+# gate.
 #
-# Required secrets (the `release` environment; Settings > Environments):
+# Required secrets (the `release` environment only; Settings > Environments):
 #   AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET — the
-#   windowsforum-codesigning-sp service principal for fara-codesigning. The
-#   same Azure AD application is authorized on Partner Center, so
-#   publish-to-store.yml reuses these three; it additionally needs
-#   STORE_SELLER_ID.
+#   windowsforum-codesigning-sp service principal for fara-codesigning.
+#   publish-to-store.yml does not use these; it has its own STORE_* secrets
+#   in the `store` environment.
 
 name: release
 
