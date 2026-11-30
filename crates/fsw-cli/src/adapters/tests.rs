@@ -548,7 +548,10 @@ fn strip_restores_the_true_original_utf8() {
 #[test]
 fn strip_restores_empty_when_the_original_was_absent() {
     let block = ps_block("C:\\m.psm1", false);
-    assert!(profile::strip_fwdslash_blocks(block.as_bytes()).is_empty());
+    assert_eq!(
+        profile::strip_fwdslash_blocks(block.as_bytes()),
+        [] as [u8; 0]
+    );
 }
 
 #[test]
@@ -673,7 +676,10 @@ fn parse_and_strip_understand_the_old_one_line_import_format() {
             .and_then(|parsed| parsed.module_path.as_deref()),
         Some("C:\\old\\ForwardSlashWindows.psm1")
     );
-    assert!(profile::strip_fwdslash_blocks(legacy.as_bytes()).is_empty());
+    assert_eq!(
+        profile::strip_fwdslash_blocks(legacy.as_bytes()),
+        [] as [u8; 0]
+    );
 }
 
 /// Version staleness is the registry marker's job (#127); *content* staleness
@@ -862,7 +868,10 @@ fn parse_blocks_recovers_the_region_that_drift_detection_compares() {
         "an eager-import block must not compare equal to the stub block"
     );
     // And it still strips cleanly, so the rewrite restores the true original.
-    assert!(profile::strip_fwdslash_blocks(eager.as_bytes()).is_empty());
+    assert_eq!(
+        profile::strip_fwdslash_blocks(eager.as_bytes()),
+        [] as [u8; 0]
+    );
 }
 
 #[test]
@@ -1164,7 +1173,7 @@ fn cleanup_task_args_pass_the_script_as_a_bare_quoted_path() {
     );
     // A fixed task name, so repeated self-cleans overwrite one task under /f
     // rather than accumulating one per run.
-    assert!(!super::CLEANUP_TASK_NAME.is_empty());
+    assert_ne!(super::CLEANUP_TASK_NAME, "");
     // /tr carries no embedded command line, so schtasks' quoting cannot bite.
     assert!(!args.iter().any(|argument| argument.contains(" & ")));
 }
@@ -1284,12 +1293,8 @@ fn the_remedy_names_the_edition_that_owns_the_policy() {
     let seven = state::classify_execution_policy(state::Edition::PowerShell, "Restricted");
     let windows = windows
         .blocked()
-        .map(|block| block.remedy.clone())
-        .unwrap_or_default();
-    let seven = seven
-        .blocked()
-        .map(|block| block.remedy.clone())
-        .unwrap_or_default();
+        .map_or_default(|block| block.remedy.clone());
+    let seven = seven.blocked().map_or_default(|block| block.remedy.clone());
     assert!(
         windows.contains("Run this in Windows PowerShell,"),
         "{windows}"
@@ -1324,8 +1329,7 @@ fn undefined_explains_that_it_means_restricted() {
     let verdict = state::classify_execution_policy(state::Edition::WindowsPowerShell, "Undefined");
     let text = verdict
         .blocked()
-        .map(state::policy_install_error)
-        .unwrap_or_default();
+        .map_or_default(state::policy_install_error);
     assert!(
         text.contains("is Undefined, which is treated as Restricted"),
         "{text}"
@@ -1337,8 +1341,7 @@ fn allsigned_says_the_adapter_is_unsupported_and_why() {
     let verdict = state::classify_execution_policy(state::Edition::PowerShell, "AllSigned");
     let text = verdict
         .blocked()
-        .map(state::policy_install_error)
-        .unwrap_or_default();
+        .map_or_default(state::policy_install_error);
     assert!(text.contains("does not support"), "{text}");
     // Signing the shipped module cannot help: the user's own profile is the
     // file that would need a signature.

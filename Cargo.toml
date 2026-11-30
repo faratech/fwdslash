@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -38,7 +38,7 @@ windows-collections = "0.3.2"
 # Pinned once here; two [build-dependencies] copies drifted as literals before.
 # windows-registry is island-pinned at 0.6 -- see docs/dependencies.md and
 # tools/update-deps.py's ISLAND_PINNED list.
-embed-resource = "3.0.11"
+embed-resource = "3.0.12"
 
 [profile.release]
 # Measured 2026-09-06 (aarch64-pc-windows-msvc): "z" vs "s" — fwdslash 478 KiB

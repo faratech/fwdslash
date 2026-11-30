@@ -364,9 +364,7 @@ pub fn uninstall() -> Result<(), AdapterError> {
     let marker_present = true;
     let state_kind = state::classify(&text);
     let install_root = if values.install_directory.is_empty() {
-        super::local_app_data()
-            .map(|dir| dir.join("ForwardSlashWindows\\cmd"))
-            .unwrap_or_default()
+        super::local_app_data().map_or_default(|dir| dir.join("ForwardSlashWindows\\cmd"))
     } else {
         PathBuf::from(&values.install_directory)
     };
@@ -515,10 +513,7 @@ fn judge_current_autorun(
     }
     state::judge_autorun(
         current.is_some(),
-        current
-            .as_ref()
-            .map(|(_, value)| value.as_str())
-            .unwrap_or_default(),
+        current.as_ref().map_or_default(|(_, value)| value.as_str()),
         &values.installed_autorun,
         &values.original_autorun,
     )
@@ -898,7 +893,7 @@ mod regression_tests {
         );
         recover_upgrade_at(&root, "prepared", values, |values, cleanup_only| {
             assert!(!cleanup_only);
-            assert!(values.version.is_empty());
+            assert_eq!(values.version, "");
             Ok(())
         })
         .expect("marker retry");

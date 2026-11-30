@@ -89,6 +89,9 @@ jobs:
       - name: Test the version bumper
         run: python3 -m unittest tools.test_bump_version
 
+      - name: Test the dependency updater
+        run: python3 -m unittest tools.test_update_deps
+
       - name: Test the bindings generator helper launch
         run: python3 -m unittest tools.test_regen_install_control
 
@@ -110,11 +113,16 @@ jobs:
           command -v jq
           python3 tools/test_check_store_submission_http.py
 
+      - name: Read the pinned Rust toolchain
+        id: rust-version
+        shell: bash
+        run: python -c "import tomllib; print('channel=' + tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
-          components: rustfmt,clippy
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.rust-version.outputs.channel }}
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -176,14 +184,17 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7.0.1
+      - name: Read the pinned Rust toolchain
+        id: rust-version
+        shell: bash
+        run: python -c "import tomllib; print('channel=' + tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          targets: x86_64-pc-windows-msvc
-          # rustfmt because windows-bindgen shells out to it to format its
-          # output, and does so silently: without it the regeneration below
-          # would "succeed" with unformatted bytes and report a false diff.
-          components: rustfmt
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.rust-version.outputs.channel }}
+        # windows-bindgen shells out to rustfmt during regeneration.
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
 
       # crates/fsw-cli/src/update/install_control.rs is committed windows-bindgen
       # output (docs/dependencies.md, "Adding a dependency", option 3).

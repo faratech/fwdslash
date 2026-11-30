@@ -57,21 +57,30 @@ impl SystemBinary {
     #[cfg(windows)]
     #[must_use]
     pub fn path(self) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+
         if self == Self::Winget {
             return winget_alias_path();
         }
-        let mut buffer = vec![0_u16; 32_768];
+        // The system directory is normally shorter than MAX_PATH. Avoid
+        // committing/zeroing 64 KiB on every helper launch; retry with the
+        // OS-reported capacity if an unusually long directory needs it.
+        let mut buffer = vec![0_u16; 260];
         // SAFETY: `buffer` is writable for the count supplied, and Windows
         // writes a NUL-terminated UTF-16 system-directory path on success.
         let Ok(buffer_length) = u32::try_from(buffer.len()) else {
             return None;
         };
-        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer_length) };
+        let mut length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer_length) };
+        if length >= buffer_length {
+            buffer.resize(length as usize, 0);
+            length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), length) };
+        }
         if length == 0 || length as usize >= buffer.len() {
             return None;
         }
         buffer.truncate(length as usize);
-        Some(PathBuf::from(String::from_utf16_lossy(&buffer)).join(self.file_name()))
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)).join(self.file_name()))
     }
 
     #[cfg(not(windows))]

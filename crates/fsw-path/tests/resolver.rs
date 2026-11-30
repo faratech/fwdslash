@@ -483,7 +483,7 @@ fn error_names_match_the_cpp_wire_values() {
         ),
     ] {
         assert_eq!(error.name(), name);
-        assert!(!error.message().is_empty());
+        assert_ne!(error.message(), "");
     }
 }
 

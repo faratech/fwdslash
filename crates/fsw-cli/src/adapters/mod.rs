@@ -438,8 +438,7 @@ pub fn execution_policy_statuses() -> Vec<PolicyStatus> {
             blocked: verdict.is_blocked(),
             remedy: verdict
                 .blocked()
-                .map(|block| block.remedy.clone())
-                .unwrap_or_default(),
+                .map_or_default(|block| block.remedy.clone()),
             status,
         });
     }

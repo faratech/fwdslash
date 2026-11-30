@@ -13,12 +13,12 @@
 use fsw_core::update::UpdateOutcome;
 use fsw_core::{
     BrokerState, CMD_ADAPTER_KEY, ExecutionPolicy, FSW_BROKER_WINDOW_CLASS, FSW_VERSION,
-    FilterServiceState, POWERSHELL_ADAPTER_ROOT, STORE_PRODUCT_ID, SettingsValues,
-    adapter_installed, adapter_outdated, adapter_version, broker_state, broker_window_exists,
-    ensure_broker_running, executable_available, executable_directory, filter_port_available,
-    filter_service_state, get_default_distribution, has_package_identity, is_store_flavor,
-    list_registered_distributions, package_architecture, package_version, probe_windows_powershell,
-    restricted_policy_message, sync_settings_to_real_hive, update, windows_integration_installed,
+    FilterServiceState, POWERSHELL_ADAPTER_ROOT, STORE_PRODUCT_ID, Snapshot, adapter_installed,
+    adapter_outdated, adapter_version, broker_state, broker_window_exists, ensure_broker_running,
+    executable_available, executable_directory, filter_port_available, filter_service_state,
+    has_package_identity, is_store_flavor, package_architecture, package_version,
+    probe_windows_powershell, restricted_policy_message, sync_settings_to_real_hive, update,
+    windows_integration_installed,
 };
 use fsw_path::{BareSlashMode, eq_ignore_case, is_valid_windows_root};
 use std::env;
@@ -293,11 +293,9 @@ fn powershell7_available() -> bool {
 
 impl State {
     fn read() -> Self {
-        let distributions = list_registered_distributions();
-        let wsl_default = get_default_distribution(&distributions);
-        // One open of the settings key for all four preferences, instead of
-        // four single-value getters.
-        let settings = SettingsValues::read();
+        // Share the resolver's single-handle Lxss/settings read. Keep this
+        // live: external writers and distro registration can change either.
+        let settings = Snapshot::current();
         let windows_powershell_key = format!("{POWERSHELL_ADAPTER_ROOT}WindowsPowerShell");
         let powershell7_key = format!("{POWERSHELL_ADAPTER_ROOT}PowerShell");
         let adapters = [
@@ -331,8 +329,8 @@ impl State {
             install_in_flight: update::install_attempt_in_flight(),
             offer: update::cached_offer(),
             last_check: update::last_update_check(),
-            distributions,
-            wsl_default,
+            distributions: settings.distributions,
+            wsl_default: settings.default_distribution,
             // 250 ms so a wedged broker cannot stall a refresh (this runs off
             // the UI thread, but the window still waits on the result to
             // repaint).
@@ -3137,7 +3135,7 @@ mod tests {
         draft.refresh(Some(r"D:\work"));
         assert_eq!(draft.text, r"D:\work");
         draft.refresh(None);
-        assert!(draft.text.is_empty());
+        assert_eq!(draft.text, "");
     }
 
     #[test]

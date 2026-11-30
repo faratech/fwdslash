@@ -772,7 +772,7 @@ mod github_check_tests {
             run_github_check(&context(false), &mut io),
             UpdateOutcome::NotDue
         );
-        assert!(io.events.is_empty());
+        assert_eq!(io.events, [] as [&str; 0]);
     }
 
     #[test]
@@ -783,7 +783,7 @@ mod github_check_tests {
             context.store_flavor = store_flavor;
             let mut io = OfflineIo::default();
             assert_eq!(run_github_check(&context, &mut io), UpdateOutcome::NotDue);
-            assert!(io.events.is_empty());
+            assert_eq!(io.events, [] as [&str; 0]);
         }
     }
 

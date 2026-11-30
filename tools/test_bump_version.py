@@ -375,7 +375,7 @@ class EncodingTests(TreeCase):
         # under test is that the bump re-encodes with the line endings it found.
         rel = "crates/fsw-broker/app.rc"
         target = self.tmp / rel
-        target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+        target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
         raw_before = target.read_bytes()
         self.assertIn(b"\r\n", raw_before)  # guards the fixture itself
         self.assertEqual(self.bump()[0], 0)

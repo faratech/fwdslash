@@ -153,8 +153,8 @@ jobs:
       # secret. Bump both values together from the msstore-cli release page.
       - name: Install the Microsoft Store CLI (pinned)
         env:
-          MSSTORE_CLI_VERSION: v0.4.3
-          MSSTORE_CLI_SHA256: c5fb008b616f96b1b55f1d52e4e0a5dd8f6c156129b5f52f9b97ec0eed11bd57
+          MSSTORE_CLI_VERSION: v0.4.4
+          MSSTORE_CLI_SHA256: d288a324541dc68244a683eb5b6445e9239bb47d1e6acf5cca4d1476017f1447
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'MSStoreCLI-win-x64.zip'
           $url = "https://github.com/microsoft/msstore-cli/releases/download/$env:MSSTORE_CLI_VERSION/MSStoreCLI-win-x64.zip"
