@@ -118,32 +118,25 @@ fn probe_command(shell: &Path) -> Command {
 }
 
 #[cfg(windows)]
-fn native_windows_powershell() -> Result<String, ProbeError> {
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    let mut buffer = [0u16; 260];
-    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), 260) };
-    if length == 0 || length as usize >= buffer.len() {
-        return Err(ProbeError::Unavailable);
-    }
-    let Some(directory) = buffer.get(..length as usize) else {
-        return Err(ProbeError::Unavailable);
-    };
-    Ok(format!(
-        "{}\\WindowsPowerShell\\v1.0\\powershell.exe",
-        String::from_utf16_lossy(directory)
-    ))
-}
-
-#[cfg(windows)]
 pub fn probe_windows_powershell() -> Result<ExecutionPolicy, ProbeError> {
     use std::io::Read;
     use std::time::Instant;
 
-    let shell = native_windows_powershell()?;
-    let mut child = probe_command(Path::new(&shell))
+    let shell = crate::SystemBinary::PowerShell
+        .path()
+        .ok_or(ProbeError::Unavailable)?;
+    let mut child = probe_command(&shell)
         .spawn()
         .map_err(|_| ProbeError::Unavailable)?;
+    let stdout = child.stdout.take().ok_or(ProbeError::Failed)?;
+    let reader = std::thread::Builder::new()
+        .name("fsw-ps-policy".to_owned())
+        .spawn(move || {
+            let mut output = String::new();
+            let _ = stdout.take(PROBE_OUTPUT_LIMIT).read_to_string(&mut output);
+            output
+        })
+        .map_err(|_| ProbeError::Failed)?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -166,14 +159,7 @@ pub fn probe_windows_powershell() -> Result<ExecutionPolicy, ProbeError> {
     if !status.success() {
         return Err(ProbeError::Failed);
     }
-    let mut output = String::new();
-    child
-        .stdout
-        .take()
-        .ok_or(ProbeError::Failed)?
-        .take(PROBE_OUTPUT_LIMIT)
-        .read_to_string(&mut output)
-        .map_err(|_| ProbeError::Failed)?;
+    let output = reader.join().map_err(|_| ProbeError::Failed)?;
     parse_effective_execution_policy(&output)
 }
 

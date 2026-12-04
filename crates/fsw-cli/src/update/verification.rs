@@ -280,10 +280,9 @@ fn verify_authenticode_status(status: i32) -> Result<(), UpdateVerificationError
 }
 
 fn package_string(value: windows::core::PWSTR) -> Result<String, UpdateVerificationError> {
-    let text =
-        unsafe { value.to_string() }.map_err(|_| UpdateVerificationError::IdentityMismatch)?;
+    let text = unsafe { value.to_string() };
     unsafe { CoTaskMemFree(Some(value.0.cast())) };
-    Ok(text)
+    text.map_err(|_| UpdateVerificationError::IdentityMismatch)
 }
 
 #[derive(Clone, Copy)]

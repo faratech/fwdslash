@@ -453,15 +453,16 @@ fn build_script_for_task(
     script.push_str(task_name);
     script.push_str("\" /f >nul 2>&1\r\n");
     if let Some(lock) = lock {
+        let lock_path = batch_quoted_path(&lock.path)?;
         // A cancelled older task must not remove the token a newer attempt
         // acquired. `findstr` only releases the lock when this script owns it.
         script.push_str("findstr /x /c:\"");
         script.push_str(&lock.owner);
-        script.push_str("\" \"");
-        script.push_str(&lock.path.display().to_string());
-        script.push_str("\" >nul && del /q \"");
-        script.push_str(&lock.path.display().to_string());
-        script.push_str("\" >nul 2>&1\r\n");
+        script.push_str("\" ");
+        script.push_str(&lock_path);
+        script.push_str(" >nul && del /q ");
+        script.push_str(&lock_path);
+        script.push_str(" >nul 2>&1\r\n");
     }
     // The XML sidecar is written next to the batch file. The running script
     // owns both artifacts, so cleanup is bounded even after an interrupted
@@ -615,9 +616,10 @@ pub fn schedule_watchdog(
     use crate::scheduled_task::{TaskLaunch, TaskRegistration};
 
     if mode == RelaunchMode::None {
+        let lock = AttemptLock::acquire(&task_name("inproc"))?;
         return Some(Watchdog {
             name: None,
-            lock: None,
+            lock: Some(lock),
         });
     }
     let powershell = if mode == RelaunchMode::None {

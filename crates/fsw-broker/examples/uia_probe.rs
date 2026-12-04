@@ -10,9 +10,11 @@ use windows::core::Result;
 
 fn describe(depth: usize, element: &IUIAutomationElement) -> Result<()> {
     unsafe {
-        let class = element.CurrentClassName()?.to_string();
-        let automation_id = element.CurrentAutomationId()?.to_string();
-        let name = element.CurrentName().map_or_default(|n| n.to_string());
+        let class = element.CurrentClassName()?.display().to_string();
+        let automation_id = element.CurrentAutomationId()?.display().to_string();
+        let name = element
+            .CurrentName()
+            .map_or_default(|n| n.display().to_string());
         let control_type = element.CurrentControlType()?.0;
         let native = element.CurrentNativeWindowHandle()?;
         let pid = element.CurrentProcessId()?;

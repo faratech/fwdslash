@@ -128,17 +128,21 @@ pub struct RawSetting {
     pub data: String,
 }
 
-/// Every type token `reg query` can print. Only the first three are ever
-/// written here; the rest are recognised so a foreign value on the key is
-/// parsed and compared rather than mistaken for part of another line.
-const REG_TYPES: [&str; 7] = [
-    "REG_SZ",
-    "REG_DWORD",
-    "REG_QWORD",
-    "REG_EXPAND_SZ",
-    "REG_MULTI_SZ",
-    "REG_BINARY",
-    "REG_NONE",
+/// Every type token `reg query` can print, paired with its pre-formatted
+/// separated (`    TYPE    `) and bare (`    TYPE`) delimiters so
+/// [`split_value_line`] never allocates during matching.
+const REG_TYPE_TOKENS: [(&str, &str, &str); 7] = [
+    ("REG_SZ", "    REG_SZ    ", "    REG_SZ"),
+    ("REG_DWORD", "    REG_DWORD    ", "    REG_DWORD"),
+    ("REG_QWORD", "    REG_QWORD    ", "    REG_QWORD"),
+    (
+        "REG_EXPAND_SZ",
+        "    REG_EXPAND_SZ    ",
+        "    REG_EXPAND_SZ",
+    ),
+    ("REG_MULTI_SZ", "    REG_MULTI_SZ    ", "    REG_MULTI_SZ"),
+    ("REG_BINARY", "    REG_BINARY    ", "    REG_BINARY"),
+    ("REG_NONE", "    REG_NONE    ", "    REG_NONE"),
 ];
 
 /// `reg query` renders integers as `0x…`; accept decimal too, since nothing
@@ -175,14 +179,12 @@ pub fn parse_reg_query(output: &str) -> Vec<(String, RawSetting)> {
 fn split_value_line(line: &str) -> Option<(String, String, String)> {
     let mut best: Option<(usize, usize)> = None;
     let mut best_kind = "";
-    for kind in REG_TYPES {
-        let separated = format!("    {kind}    ");
-        let found = if let Some(at) = line.find(&separated) {
+    for (kind, separated, bare) in REG_TYPE_TOKENS {
+        let found = if let Some(at) = line.find(separated) {
             Some((at, separated.len()))
         } else {
             // A value with empty data prints the type with nothing after it.
-            let bare = format!("    {kind}");
-            match line.find(&bare) {
+            match line.find(bare) {
                 Some(at)
                     if line
                         .get(at + bare.len()..)
@@ -317,13 +319,14 @@ mod imp {
         }
     }
 
-    /// Runs `reg.exe` and returns its stdout, with the same bound. The reader
-    /// runs on a thread of its own so a child that never closes the pipe
-    /// cannot park the caller; on timeout that thread is left to finish and
-    /// the answer is `None`.
+    /// Runs `reg.exe` and returns its stdout, with the same bound. Stdout is
+    /// drained on a dedicated thread so a full pipe cannot deadlock the child,
+    /// and a timed-out child is explicitly killed and reaped.
     fn reg_output(arguments: &[&str]) -> Option<String> {
+        use std::io::Read;
+
         let exe = SystemBinary::Reg.path()?;
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .args(arguments)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -331,17 +334,35 @@ mod imp {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::Builder::new()
             .name("fsw-reg-query".to_owned())
             .spawn(move || {
-                let _ = sender.send(child.wait_with_output().ok());
+                let mut bytes = Vec::new();
+                let _ = stdout.read_to_end(&mut bytes);
+                bytes
             })
             .ok()?;
-        match receiver.recv_timeout(REG_TIMEOUT) {
-            Ok(Some(output)) => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
-            _ => None,
+        let deadline = Instant::now() + REG_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_status)) => break,
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(REG_POLL);
         }
+        let bytes = reader.join().ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn settings_key_argument() -> String {
@@ -518,16 +539,51 @@ fn announce(result: Result<(), u32>) -> Result<(), u32> {
     result
 }
 
-/// Writes a `REG_DWORD` settings value through [`write_plan`].
-pub fn set_setting_u32(name: &str, value: u32) -> Result<(), u32> {
+pub(crate) fn set_setting_u32_quiet(name: &str, value: u32) -> Result<(), u32> {
     #[cfg(windows)]
     {
-        announce(imp::set_setting(name, &SettingValue::Dword(value)))
+        imp::set_setting(name, &SettingValue::Dword(value))
     }
     #[cfg(not(windows))]
     {
         let _ = (name, value);
         Ok(())
+    }
+}
+
+pub(crate) fn set_setting_string_quiet(name: &str, value: &str) -> Result<(), u32> {
+    #[cfg(windows)]
+    {
+        imp::set_setting(name, &SettingValue::Sz(value.to_owned()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, value);
+        Ok(())
+    }
+}
+
+pub(crate) fn delete_setting_quiet(name: &str) -> Result<(), u32> {
+    #[cfg(windows)]
+    {
+        imp::delete_setting(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Ok(())
+    }
+}
+
+/// Writes a `REG_DWORD` settings value through [`write_plan`].
+pub fn set_setting_u32(name: &str, value: u32) -> Result<(), u32> {
+    #[cfg(windows)]
+    {
+        announce(set_setting_u32_quiet(name, value))
+    }
+    #[cfg(not(windows))]
+    {
+        set_setting_u32_quiet(name, value)
     }
 }
 
@@ -548,12 +604,11 @@ pub fn set_setting_u64(name: &str, value: u64) -> Result<(), u32> {
 pub fn set_setting_string(name: &str, value: &str) -> Result<(), u32> {
     #[cfg(windows)]
     {
-        announce(imp::set_setting(name, &SettingValue::Sz(value.to_owned())))
+        announce(set_setting_string_quiet(name, value))
     }
     #[cfg(not(windows))]
     {
-        let _ = (name, value);
-        Ok(())
+        set_setting_string_quiet(name, value)
     }
 }
 
@@ -562,12 +617,11 @@ pub fn set_setting_string(name: &str, value: &str) -> Result<(), u32> {
 pub fn delete_setting(name: &str) -> Result<(), u32> {
     #[cfg(windows)]
     {
-        announce(imp::delete_setting(name))
+        announce(delete_setting_quiet(name))
     }
     #[cfg(not(windows))]
     {
-        let _ = name;
-        Ok(())
+        delete_setting_quiet(name)
     }
 }
 

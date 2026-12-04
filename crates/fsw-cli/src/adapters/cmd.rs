@@ -392,7 +392,12 @@ pub fn uninstall() -> Result<(), AdapterError> {
     let mut removal_path = values.removal_path.clone();
     let mut have_removal_path = !removal_path.is_empty();
     if state_kind == state::MarkerState::Removing && have_removal_path {
-        renamed = Path::new(&removal_path).exists();
+        if Path::new(&removal_path).exists() {
+            renamed = true;
+        } else if !install_root.as_os_str().is_empty() && install_root.exists() {
+            std::fs::rename(&install_root, &removal_path)?;
+            renamed = true;
+        }
     } else if !install_root.as_os_str().is_empty() && install_root.exists() {
         let removal = format!(
             "{}.removing-{transaction_hint}",
@@ -434,8 +439,8 @@ pub fn uninstall() -> Result<(), AdapterError> {
             return Err(AdapterError::new("cmd.exe was not found."));
         };
         let _ = Command::new(cmd)
-            .args(["/c", "rmdir", "/s", "/q"])
-            .arg(&removal_path)
+            .args(["/d", "/c", "rmdir /s /q \"%FSW_RMDIR%\""])
+            .env("FSW_RMDIR", &removal_path)
             .creation_flags(0x0800_0000)
             .status();
     }
@@ -634,6 +639,8 @@ pub fn active_upgrade_paths() -> Vec<PathBuf> {
 /// when it is gone, and cost nothing (one `if exist`) on a normal shell start —
 /// with the macros never routing through an orphaned controller copy.
 fn generate_autorun(probe: &str, alias: &str) -> String {
+    let probe = probe.replace('%', "%%");
+    let alias = alias.replace('%', "%%");
     format!(
         "@echo off\r\n\
          if exist \"{probe}\" goto fsw_present\r\n\

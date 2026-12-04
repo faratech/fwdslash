@@ -8,14 +8,15 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
+use std::sync::OnceLock;
+
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
     UIA_ToolBarControlTypeId,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -125,33 +126,29 @@ fn app_path_registration(executable: &str) -> Option<String> {
     ));
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         unsafe {
-            let mut key: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(hive, subkey.as_ptr(), 0, KEY_READ, &raw mut key) != 0 {
-                continue;
-            }
             let mut bytes = 0u32;
-            let status = RegQueryValueExW(
-                key,
+            let status = RegGetValueW(
+                hive,
+                subkey.as_ptr(),
                 std::ptr::null(),
-                std::ptr::null_mut(),
+                RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &raw mut bytes,
             );
             if status != 0 || bytes == 0 || !bytes.is_multiple_of(2) {
-                RegCloseKey(key);
                 continue;
             }
             let mut value = vec![0u16; (bytes / 2) as usize];
-            let status = RegQueryValueExW(
-                key,
+            let status = RegGetValueW(
+                hive,
+                subkey.as_ptr(),
                 std::ptr::null(),
-                std::ptr::null_mut(),
+                RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
                 value.as_mut_ptr().cast(),
                 &raw mut bytes,
             );
-            RegCloseKey(key);
             if status == 0 {
                 return Some(from_wide(&value));
             }
@@ -190,7 +187,7 @@ fn is_observed_chromium_omnibox(element: &IUIAutomationElement) -> bool {
     // is deliberately not matched: Chromium localizes it, and an English name
     // requirement would silently exclude every localized installation. A
     // web-content edit control never carries the Chromium chrome class.
-    equals(&class.to_string(), "OmniboxViewViews")
+    equals(&class.display().to_string(), "OmniboxViewViews")
 }
 
 fn is_web_content_class(class: &str) -> bool {
@@ -230,44 +227,27 @@ fn control_view_chain_is_browser_chrome(
     false
 }
 
-fn has_safe_control_view_ancestry(
+fn collect_control_view_ancestry(
     automation: &IUIAutomation,
     focused: &IUIAutomationElement,
-    foreground_process: u32,
     foreground: HWND,
-) -> bool {
-    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
-        return false;
-    };
+) -> Option<Vec<StructuralNode>> {
+    let walker = unsafe { automation.ControlViewWalker() }.ok()?;
     let mut current = focused.clone();
     let mut nodes = Vec::with_capacity(MAX_CONTROL_VIEW_ANCESTRY);
     for _ in 0..MAX_CONTROL_VIEW_ANCESTRY {
-        let Ok(process_id) = (unsafe { current.CurrentProcessId() }) else {
-            return false;
-        };
-        let Ok(class_name) = (unsafe { current.CurrentClassName() }) else {
-            return false;
-        };
-        let Ok(automation_id) = (unsafe { current.CurrentAutomationId() }) else {
-            return false;
-        };
-        let Ok(name) = (unsafe { current.CurrentName() }) else {
-            return false;
-        };
-        let Ok(control_type) = (unsafe { current.CurrentControlType() }) else {
-            return false;
-        };
-        let Ok(native_window) = (unsafe { current.CurrentNativeWindowHandle() }) else {
-            return false;
-        };
-        let Ok(process_id) = u32::try_from(process_id) else {
-            return false;
-        };
+        let process_id = unsafe { current.CurrentProcessId() }.ok()?;
+        let class_name = unsafe { current.CurrentClassName() }.ok()?;
+        let automation_id = unsafe { current.CurrentAutomationId() }.ok()?;
+        let name = unsafe { current.CurrentName() }.ok()?;
+        let control_type = unsafe { current.CurrentControlType() }.ok()?;
+        let native_window = unsafe { current.CurrentNativeWindowHandle() }.ok()?;
+        let process_id = u32::try_from(process_id).ok()?;
         nodes.push(StructuralNode {
             process_id,
-            class_name: class_name.to_string(),
-            automation_id: automation_id.to_string(),
-            name: name.to_string(),
+            class_name: class_name.display().to_string(),
+            automation_id: automation_id.display().to_string(),
+            name: name.display().to_string(),
             control_type: control_type.0,
             native_window: native_window.0 as isize,
         });
@@ -275,176 +255,40 @@ fn has_safe_control_view_ancestry(
             .last()
             .is_some_and(|node| node.native_window == foreground as isize)
         {
-            return control_view_chain_is_browser_chrome(
-                &nodes,
-                foreground_process,
-                foreground as isize,
-            );
+            return Some(nodes);
         }
-        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
-            return false;
-        };
-        current = parent;
+        current = unsafe { walker.GetParentElement(&current) }.ok()?;
     }
-    false
+    None
 }
 
-fn has_observed_gecko_urlbar_ancestry(
-    automation: &IUIAutomation,
-    focused: &IUIAutomationElement,
-    foreground_process: u32,
-    foreground: HWND,
-) -> bool {
-    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
-        return false;
-    };
-    let mut current = focused.clone();
-    let mut nodes = Vec::with_capacity(5);
-    for _ in 0..5 {
-        let Ok(process_id) = (unsafe { current.CurrentProcessId() }) else {
-            return false;
-        };
-        let Ok(class_name) = (unsafe { current.CurrentClassName() }) else {
-            return false;
-        };
-        let Ok(automation_id) = (unsafe { current.CurrentAutomationId() }) else {
-            return false;
-        };
-        let Ok(name) = (unsafe { current.CurrentName() }) else {
-            return false;
-        };
-        let Ok(control_type) = (unsafe { current.CurrentControlType() }) else {
-            return false;
-        };
-        let Ok(native_window) = (unsafe { current.CurrentNativeWindowHandle() }) else {
-            return false;
-        };
-        let Ok(process_id) = u32::try_from(process_id) else {
-            return false;
-        };
-        nodes.push(StructuralNode {
-            process_id,
-            class_name: class_name.to_string(),
-            automation_id: automation_id.to_string(),
-            name: name.to_string(),
-            control_type: control_type.0,
-            native_window: native_window.0 as isize,
-        });
-        if nodes
-            .last()
-            .is_some_and(|node| node.native_window == foreground as isize)
-        {
-            break;
-        }
-        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
-            return false;
-        };
-        current = parent;
+fn log_chain_mismatch(tag: &str, nodes: &[StructuralNode], foreground: HWND) {
+    if !admit_log_enabled() {
+        return;
     }
-    let matched = observed_gecko_urlbar_chain(&nodes, foreground_process, foreground as isize);
-    if !matched {
-        let chain = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                format!(
-                    "[{index}] class='{}' automation_id='{}' name='{}' control_type={} pid={} hwnd={:#x}",
-                    node.class_name,
-                    node.automation_id,
-                    node.name,
-                    node.control_type,
-                    node.process_id,
-                    node.native_window
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" | ");
-        admit_log(&format!(
-            "admit=gecko_chain_mismatch foreground_hwnd={:#x} chain: {chain}",
-            foreground as usize
-        ));
-    }
-    matched
-}
-
-fn has_observed_brave_omnibox_ancestry(
-    automation: &IUIAutomation,
-    focused: &IUIAutomationElement,
-    foreground_process: u32,
-    foreground: HWND,
-) -> bool {
-    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
-        return false;
-    };
-    let mut current = focused.clone();
-    let mut nodes = Vec::with_capacity(9);
-    for _ in 0..9 {
-        let Ok(process_id) = (unsafe { current.CurrentProcessId() }) else {
-            return false;
-        };
-        let Ok(class_name) = (unsafe { current.CurrentClassName() }) else {
-            return false;
-        };
-        let Ok(automation_id) = (unsafe { current.CurrentAutomationId() }) else {
-            return false;
-        };
-        let Ok(name) = (unsafe { current.CurrentName() }) else {
-            return false;
-        };
-        let Ok(control_type) = (unsafe { current.CurrentControlType() }) else {
-            return false;
-        };
-        let Ok(native_window) = (unsafe { current.CurrentNativeWindowHandle() }) else {
-            return false;
-        };
-        let Ok(process_id) = u32::try_from(process_id) else {
-            return false;
-        };
-        nodes.push(StructuralNode {
-            process_id,
-            class_name: class_name.to_string(),
-            automation_id: automation_id.to_string(),
-            name: name.to_string(),
-            control_type: control_type.0,
-            native_window: native_window.0 as isize,
-        });
-        if nodes
-            .last()
-            .is_some_and(|node| node.native_window == foreground as isize)
-        {
-            break;
-        }
-        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
-            return false;
-        };
-        current = parent;
-    }
-    let matched = observed_brave_omnibox_chain(&nodes, foreground_process, foreground as isize);
-    if !matched {
-        // Brave is the deepest nine-node pin and the most likely to break on
-        // a point release; without this dump every such break was invisible.
-        let chain = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                format!(
-                    "[{index}] class='{}' automation_id='{}' name='{}' control_type={} pid={} hwnd={:#x}",
-                    node.class_name,
-                    node.automation_id,
-                    node.name,
-                    node.control_type,
-                    node.process_id,
-                    node.native_window
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" | ");
-        admit_log(&format!(
-            "admit=brave_chain_mismatch foreground_hwnd={:#x} chain: {chain}",
-            foreground as usize
-        ));
-    }
-    matched
+    // Never log `node.name`: for top-level browser windows it holds the active
+    // page title or local `file://` path, and for controls it holds form labels
+    // (PRIVACY.md).
+    let chain = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            format!(
+                "[{index}] class='{}' automation_id='{}' has_name={} control_type={} pid={} hwnd={:#x}",
+                node.class_name,
+                node.automation_id,
+                !node.name.is_empty(),
+                node.control_type,
+                node.process_id,
+                node.native_window
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    admit_log(&format!(
+        "admit={tag} foreground_hwnd={:#x} chain: {chain}",
+        foreground as usize
+    ));
 }
 
 fn observed_brave_omnibox_chain(
@@ -469,7 +313,9 @@ fn observed_brave_omnibox_chain(
     control_view_chain_is_browser_chrome(nodes, foreground_process, foreground)
         && equals(&first.class_name, "BraveOmniboxViewViews")
         && equals(&first.automation_id, "view_1012")
-        && equals(&first.name, "Address and search bar")
+        // Localized across non-English Brave builds; structure + App Paths
+        // carry the identity claim, matching Gecko.
+        && !first.name.is_empty()
         && equals(&second.class_name, "BraveLocationBarView")
         && equals(&third.class_name, "BraveToolbarView")
         && equals(&third.automation_id, "view_1000")
@@ -532,13 +378,19 @@ pub fn focused_field_eligibility(
         ));
         return FocusEligibility::Rejected;
     }
-    if !has_safe_control_view_ancestry(automation, focused, foreground_process, foreground) {
-        admit_log(&format!(
-            "admit=rejected reason=ancestry foreground_pid={foreground_process} foreground_hwnd={:#x}",
-            foreground as usize
-        ));
+    let Some(nodes) =
+        collect_control_view_ancestry(automation, focused, foreground).filter(|nodes| {
+            control_view_chain_is_browser_chrome(nodes, foreground_process, foreground as isize)
+        })
+    else {
+        if admit_log_enabled() {
+            admit_log(&format!(
+                "admit=rejected reason=ancestry foreground_pid={foreground_process} foreground_hwnd={:#x}",
+                foreground as usize
+            ));
+        }
         return FocusEligibility::Rejected;
-    }
+    };
     match registered_browser_family(foreground_process) {
         Some(BrowserFamily::Chromium) if is_observed_chromium_omnibox(focused) => {
             admit_log("admit=eligible family=chromium profile=omnibox");
@@ -547,40 +399,35 @@ pub fn focused_field_eligibility(
                 profile: OBSERVED_CHROMIUM_PROFILE,
             }
         }
-        Some(BrowserFamily::Chromium)
-            if has_observed_brave_omnibox_ancestry(
-                automation,
-                focused,
-                foreground_process,
-                foreground,
-            ) =>
-        {
-            admit_log("admit=eligible family=brave profile=omnibox");
-            FocusEligibility::Eligible {
-                family: BrowserFamily::Chromium,
-                profile: OBSERVED_BRAVE_PROFILE,
-            }
-        }
-        Some(BrowserFamily::Gecko)
-            if has_observed_gecko_urlbar_ancestry(
-                automation,
-                focused,
-                foreground_process,
-                foreground,
-            ) =>
-        {
-            admit_log("admit=eligible family=gecko profile=urlbar");
-            FocusEligibility::Eligible {
-                family: BrowserFamily::Gecko,
-                profile: OBSERVED_GECKO_PROFILE,
+        Some(BrowserFamily::Chromium) => {
+            if observed_brave_omnibox_chain(&nodes, foreground_process, foreground as isize) {
+                admit_log("admit=eligible family=brave profile=omnibox");
+                FocusEligibility::Eligible {
+                    family: BrowserFamily::Chromium,
+                    profile: OBSERVED_BRAVE_PROFILE,
+                }
+            } else {
+                log_chain_mismatch("brave_chain_mismatch", &nodes, foreground);
+                FocusEligibility::Rejected
             }
         }
         Some(BrowserFamily::Gecko) => {
-            admit_log(&format!(
-                "admit=unverified_gecko foreground_pid={foreground_process} foreground_hwnd={:#x}",
-                foreground as usize
-            ));
-            FocusEligibility::UnverifiedGecko
+            if observed_gecko_urlbar_chain(&nodes, foreground_process, foreground as isize) {
+                admit_log("admit=eligible family=gecko profile=urlbar");
+                FocusEligibility::Eligible {
+                    family: BrowserFamily::Gecko,
+                    profile: OBSERVED_GECKO_PROFILE,
+                }
+            } else {
+                log_chain_mismatch("gecko_chain_mismatch", &nodes, foreground);
+                if admit_log_enabled() {
+                    admit_log(&format!(
+                        "admit=unverified_gecko foreground_pid={foreground_process} foreground_hwnd={:#x}",
+                        foreground as usize
+                    ));
+                }
+                FocusEligibility::UnverifiedGecko
+            }
         }
         _ => {
             admit_log("admit=rejected reason=not_a_registered_browser");
@@ -589,19 +436,31 @@ pub fn focused_field_eligibility(
     }
 }
 
+fn admit_log_path() -> Option<&'static str> {
+    static LOG_PATH: OnceLock<Option<String>> = OnceLock::new();
+    LOG_PATH
+        .get_or_init(|| {
+            std::env::var("FSW_DIAGNOSTIC_LOG")
+                .ok()
+                .filter(|path| !path.is_empty())
+        })
+        .as_deref()
+}
+
+fn admit_log_enabled() -> bool {
+    admit_log_path().is_some()
+}
+
 /// Admission diagnostics share the broker's `FSW_DIAGNOSTIC_LOG` convention.
 /// Kept local so the pure admission module stays independent of the tray.
 fn admit_log(message: &str) {
-    let Ok(path) = std::env::var("FSW_DIAGNOSTIC_LOG") else {
+    let Some(path) = admit_log_path() else {
         return;
     };
-    if path.is_empty() {
-        return;
-    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
         use std::io::Write;
         let _ = writeln!(file, "{message}");

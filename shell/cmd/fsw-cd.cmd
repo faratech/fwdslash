@@ -14,7 +14,6 @@ setlocal DisableDelayedExpansion
 
 if "%~1"=="" goto native
 if not "%~3"=="" goto native
-if not exist "%~dp0fwdslash.exe" goto native
 if "%~2"=="" goto single
 rem Two arguments qualify only as "/d <slash path>".
 if /i not "%~1"=="/d" goto native
@@ -36,20 +35,27 @@ if "%fsw_target:~2,1%"=="" goto native
 if "%fsw_target:~2,1%"==":" goto native
 
 :resolve
+if not exist "%~dp0fwdslash.exe" goto native
 rem FOR /F cannot report the child's exit code, so the controller makes its
 rem single stdout line self-describing instead (issue #136): a resolved UNC
 rem path on success, and ":native" when the caller should run its own verb.
 rem A colon cannot begin a UNC path, so the two can never be confused. Nothing
 rem touches the filesystem here any more -- this used to write, read and delete
 rem a %TEMP% file on every "cd /x" purely to recover the exit code.
+rem The target travels via the fsw_target env var (--from-env) so cmd.exe never
+rem parses metacharacters (), &, |, <, >, ^, % inside the FOR /F backtick command.
 rem Its stderr is left alone: that is where the user-facing message appears.
 set "fsw_path="
-for /f "usebackq delims=" %%T in (`^"^"%~dp0fwdslash.exe^" cmd-cd ^"%fsw_target%^"^"`) do set "fsw_path=%%T"
+for /f "usebackq delims=" %%T in (`^"^"%~dp0fwdslash.exe^" cmd-cd --from-env fsw_target^"`) do set "fsw_path=%%T"
 if "%fsw_path%"==":native" goto native
 rem An empty capture is the rejected case, which has already explained itself
 rem on stderr. Running the native verb on "/etc" would be the worse guess.
 if not defined fsw_path exit /b 1
-endlocal & pushd "%fsw_path%"
+if "%fsw_path:~0,2%"=="\\" (
+    endlocal & pushd "%fsw_path%"
+) else (
+    endlocal & cd /d "%fsw_path%"
+)
 goto :eof
 
 :native

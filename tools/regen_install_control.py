@@ -52,10 +52,10 @@ OUTPUT_PATH = REPO_ROOT / "crates" / "fsw-cli" / "src" / "update" / "install_con
 # ---------------------------------------------------------------------------
 
 NAMESPACE = "Windows.ApplicationModel.Store.Preview.InstallControl"
-BINDGEN_VERSION = "0.62.1"
+BINDGEN_VERSION = "0.101.0"
 # The `windows` crate the generated code is compiled against, and the one whose
 # missing namespace is the reason this file exists.
-WINDOWS_CRATE_VERSION = "0.62.2"
+WINDOWS_CRATE_VERSION = "0.101.0"
 WINMD_VERSION = "10.0.26100.0"
 WINMD_WINDOWS_PATH = (
     r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata"
@@ -80,8 +80,7 @@ WINMD_WSL_PATH = (
 # slots survive as `usize` placeholders, so layout is unaffected) rather than
 # forcing two more `windows` features into the binary for methods this product
 # never calls.
-FLAGS = ["--flat"]
-REFERENCE = "windows,skip-root,Windows.Foundation"
+FLAGS: list[str] = []
 
 # Methods the generator drops, listed here so the count is a checked fact
 # rather than a memory: adding a reference above would change it.
@@ -129,10 +128,17 @@ HEADER_TEMPLATE = '''\
 //! needs, and both are scoped to this file. No hand-written code in this crate
 //! carries any.
 
-// The generated block below allows `clippy::all`; this workspace additionally
-// turns on `clippy::pedantic`, which no generated binding satisfies (81
-// warnings from this file without it).
-#![allow(clippy::pedantic)]
+// The generated bindings use Windows PascalCase method/field names and expose
+// the full namespace surface, so scope lint allowances to this generated file.
+#![allow(
+    non_snake_case,
+    non_camel_case_types,
+    non_upper_case_globals,
+    dead_code,
+    unused_variables,
+    clippy::all,
+    clippy::pedantic
+)]
 
 '''
 
@@ -154,9 +160,7 @@ windows-bindgen = "={BINDGEN_VERSION}"
 DRIVER_MAIN_RS = '''\
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `bindgen` is #[must_use]: it returns the "skipping ..." warnings.
-    let warnings = windows_bindgen::bindgen(&args);
-    eprint!("{warnings}");
+    windows_bindgen::bindgen(&args);
 }
 '''
 
@@ -196,7 +200,6 @@ def bindgen_args(winmd: str, out: str) -> list[str]:
         "--in", winmd,
         "--out", out,
         *FLAGS,
-        "--reference", REFERENCE,
         "--filter", NAMESPACE,
     ]
 

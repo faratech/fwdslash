@@ -339,6 +339,16 @@ impl Snapshot {
             wsl_default: self.default_distribution.as_deref(),
         }
     }
+
+    #[must_use]
+    pub fn context_strings(&self) -> Context<'_, [String]> {
+        Context {
+            registry: self.distributions.as_slice(),
+            mode: self.bare_slash_mode,
+            preferred: self.bare_slash_pinned.as_deref(),
+            wsl_default: self.default_distribution.as_deref(),
+        }
+    }
 }
 
 /// The current package full name
@@ -439,7 +449,11 @@ pub fn package_architecture() -> Option<String> {
             .split('_')
             .filter(|field| !field.is_empty())
             .collect();
-        fields.get(fields.len() - 2).map(|arch| (*arch).to_string())
+        fields
+            .len()
+            .checked_sub(2)
+            .and_then(|index| fields.get(index))
+            .map(|arch| (*arch).to_string())
     })
     .clone()
 }
@@ -640,18 +654,28 @@ pub fn write_bare_slash_settings(
     pinned_distribution: &str,
     root: Option<&str>,
 ) -> Result<(), u32> {
-    let mode = set_setting_u32(FSW_BARE_SLASH_MODE_VALUE, u32::from(default_mode));
+    let mode =
+        settings_write::set_setting_u32_quiet(FSW_BARE_SLASH_MODE_VALUE, u32::from(default_mode));
 
     let pinned = if default_mode && !pinned_distribution.is_empty() {
-        set_setting_string(FSW_BARE_SLASH_DISTRIBUTION_VALUE, pinned_distribution)
+        settings_write::set_setting_string_quiet(
+            FSW_BARE_SLASH_DISTRIBUTION_VALUE,
+            pinned_distribution,
+        )
     } else {
-        delete_setting(FSW_BARE_SLASH_DISTRIBUTION_VALUE)
+        settings_write::delete_setting_quiet(FSW_BARE_SLASH_DISTRIBUTION_VALUE)
     };
 
     let configured_root = match root {
-        Some(path) if !path.is_empty() => set_setting_string(FSW_BARE_SLASH_ROOT_VALUE, path),
-        _ => delete_setting(FSW_BARE_SLASH_ROOT_VALUE),
+        Some(path) if !path.is_empty() => {
+            settings_write::set_setting_string_quiet(FSW_BARE_SLASH_ROOT_VALUE, path)
+        }
+        _ => settings_write::delete_setting_quiet(FSW_BARE_SLASH_ROOT_VALUE),
     };
+
+    if mode.is_ok() || pinned.is_ok() || configured_root.is_ok() {
+        broadcast_state_changed();
+    }
 
     mode.and(pinned).and(configured_root)
 }
@@ -664,8 +688,7 @@ pub fn resolve_user_target(
     snapshot: &Snapshot,
     base: Option<fsw_path::TargetBase<'_>>,
 ) -> Result<fsw_path::UserTarget, fsw_path::TargetError> {
-    let refs: Vec<&str> = snapshot.distributions.iter().map(String::as_str).collect();
-    let context = snapshot.context(&refs);
+    let context = snapshot.context_strings();
     fsw_path::resolve_user_target(
         input,
         Some(&context),
@@ -743,8 +766,7 @@ pub fn resolve_user_slash_path<'b>(
         return resolve_under_root(input, root, render_buf);
     }
 
-    let refs: Vec<&str> = snapshot.distributions.iter().map(String::as_str).collect();
-    let ctx = snapshot.context(&refs);
+    let ctx = snapshot.context_strings();
     resolve(input, &ctx, render_buf)
 }
 
@@ -873,8 +895,22 @@ pub fn adapter_version(marker_key_path: &str) -> Option<String> {
 /// should be reinstalled. An adapter that is not installed is never outdated.
 #[must_use]
 pub fn adapter_outdated(marker_key_path: &str, current_version: &str) -> bool {
-    adapter_installed(marker_key_path)
-        && adapter_version(marker_key_path).as_deref() != Some(current_version)
+    #[cfg(windows)]
+    {
+        use windows_registry::CURRENT_USER;
+        let Ok(key) = CURRENT_USER.open(marker_key_path) else {
+            return false;
+        };
+        if key.get_string("State").as_deref() != Ok("installed") {
+            return false;
+        }
+        key.get_string("Version").ok().as_deref() != Some(current_version)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (marker_key_path, current_version);
+        false
+    }
 }
 
 /// Whether the Windows-surface integration is installed.
@@ -903,19 +939,15 @@ pub fn executable_available(name: &str) -> bool {
     unsafe {
         use windows_sys::Win32::Storage::FileSystem::SearchPathW;
         let wide_name = to_wide(name);
-        let mut buffer = vec![0u16; 32768].into_boxed_slice();
-        let Ok(buffer_length) = u32::try_from(buffer.len()) else {
-            return false;
-        };
         let length = SearchPathW(
             std::ptr::null(),
             wide_name.as_ptr(),
             std::ptr::null(),
-            buffer_length,
-            buffer.as_mut_ptr(),
+            0,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        length > 0 && (length as usize) < buffer.len()
+        length > 0
     }
     #[cfg(not(windows))]
     {
@@ -967,23 +999,27 @@ pub fn settings_window_exists() -> bool {
         unsafe extern "system" fn on_window(window: HWND, lparam: isize) -> i32 {
             unsafe {
                 let state = &mut *(lparam as *mut Search);
+                let expected_len = state.title.len().saturating_sub(1);
                 let length = GetWindowTextLengthW(window);
-                if length <= 0 {
-                    return 1;
-                }
                 let Ok(length) = usize::try_from(length) else {
                     return 1;
                 };
-                let Some(text_length) = length.checked_add(1) else {
+                if length != expected_len {
+                    return 1;
+                }
+                let mut text = [0u16; 64];
+                if length >= text.len() {
+                    return 1;
+                }
+                let Ok(buf_len) = i32::try_from(text.len()) else {
                     return 1;
                 };
-                let mut text = vec![0u16; text_length];
-                let Ok(text_length) = i32::try_from(text.len()) else {
+                let copied = GetWindowTextW(window, text.as_mut_ptr(), buf_len);
+                let Ok(copied) = usize::try_from(copied) else {
                     return 1;
                 };
-                GetWindowTextW(window, text.as_mut_ptr(), text_length);
                 // `title` carries its NUL; compare the caption against the rest.
-                if text.get(..length) != state.title.get(..state.title.len() - 1) {
+                if text.get(..copied) != state.title.get(..expected_len) {
                     return 1;
                 }
                 let mut owner = 0u32;

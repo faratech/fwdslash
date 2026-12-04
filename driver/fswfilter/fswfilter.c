@@ -58,6 +58,9 @@ typedef struct _FSW_GLOBALS {
   PFLT_FILTER Filter;
   PFLT_PORT ServerPort;
   EX_PUSH_LOCK MappingsLock;
+  //  Total distributions across all active slots; read lock-free on PreCreate
+  //  to bail out immediately when no mappings are published.
+  volatile LONG ActiveDistributionCount;
   FSW_SESSION_MAPPINGS Mappings[FSW_MAX_INTERACTIVE_SESSIONS];
   //  Every live connection, guarded by MappingsLock.
   PFSW_CONNECTION_CONTEXT Connections[FSW_MAX_CONNECTIONS];
@@ -102,7 +105,7 @@ _IRQL_requires_max_(APC_LEVEL)
 static BOOLEAN FswIsValidDistributionName(
     _In_reads_(FSW_MAX_DISTRIBUTION_NAME) const WCHAR* Name);
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN FswIsValidVolumeName(
     _In_reads_(FSW_MAX_VOLUME_NAME) const WCHAR* Name);
 _IRQL_requires_max_(APC_LEVEL)
@@ -117,16 +120,16 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS FswBuildPortSecurityDescriptor(
     _Outptr_result_maybenull_ PSECURITY_DESCRIPTOR* Descriptor);
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN FswSplitNamespace(_In_ PCUNICODE_STRING RelativeName,
                                  _Out_ PUNICODE_STRING Distribution,
                                  _Out_ PUNICODE_STRING Remainder);
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN FswIsCandidateDistribution(
     _In_ PCUNICODE_STRING FirstComponent);
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN FswOwnsDistribution(_In_ PFSW_REQUESTOR_IDENTITY Identity,
                                    _In_ PCUNICODE_STRING Volume,
                                    _In_ PCUNICODE_STRING FirstComponent);
@@ -309,6 +312,17 @@ FswIsValidDistributionName(
   return TRUE;
 }
 
+static VOID
+FswUpdateActiveDistributionCountLocked(VOID) {
+  LONG total = 0;
+  for (ULONG index = 0; index < FSW_MAX_INTERACTIVE_SESSIONS; ++index) {
+    if (Globals.Mappings[index].Owner != NULL) {
+      total += (LONG)Globals.Mappings[index].DistributionCount;
+    }
+  }
+  WriteRelease(&Globals.ActiveDistributionCount, total);
+}
+
 _IRQL_requires_max_(APC_LEVEL)
 static VOID
 FswClearMappingsForOwner(_In_ PFSW_CONNECTION_CONTEXT Owner) {
@@ -319,6 +333,7 @@ FswClearMappingsForOwner(_In_ PFSW_CONNECTION_CONTEXT Owner) {
     if (Globals.Mappings[index].Owner == Owner) {
       RtlZeroMemory(&Globals.Mappings[index],
                     sizeof(Globals.Mappings[index]));
+      FswUpdateActiveDistributionCountLocked();
       break;
     }
   }
@@ -447,7 +462,7 @@ FswBuildPortSecurityDescriptor(
 //  trailing separator.
 //
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN
 FswSplitNamespace(_In_ PCUNICODE_STRING RelativeName,
                   _Out_ PUNICODE_STRING Distribution,
@@ -535,7 +550,7 @@ FswSplitNamespace(_In_ PCUNICODE_STRING RelativeName,
 //  the real per-(session, SID) lookup.
 //
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN
 FswIsCandidateDistribution(_In_ PCUNICODE_STRING FirstComponent) {
   BOOLEAN candidate = FALSE;
@@ -564,7 +579,7 @@ FswIsCandidateDistribution(_In_ PCUNICODE_STRING FirstComponent) {
 }
 
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN
 FswIsValidVolumeName(_In_reads_(FSW_MAX_VOLUME_NAME) const WCHAR* Name) {
   const UNICODE_STRING prefix = RTL_CONSTANT_STRING(L"\\Device\\");
@@ -591,7 +606,7 @@ FswIsValidVolumeName(_In_reads_(FSW_MAX_VOLUME_NAME) const WCHAR* Name) {
 }
 
 _Must_inspect_result_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static BOOLEAN
 FswOwnsDistribution(_In_ PFSW_REQUESTOR_IDENTITY Identity,
                     _In_ PCUNICODE_STRING Volume,
@@ -639,7 +654,7 @@ FswBuildTargetName(_In_ PCUNICODE_STRING Distribution,
                    _In_ PCUNICODE_STRING Remainder,
                    _Out_ PUNICODE_STRING TargetName) {
   const UNICODE_STRING prefix =
-      RTL_CONSTANT_STRING(L"\\??\\UNC\\wsl.localhost\\");
+      RTL_CONSTANT_STRING(L"\\GLOBAL??\\UNC\\wsl.localhost\\");
   const ULONG required = prefix.Length + Distribution->Length +
                          Remainder->Length + sizeof(WCHAR);
 
@@ -754,9 +769,12 @@ FswPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
   FSW_REQUESTOR_IDENTITY identity;
   BOOLEAN eligible = FALSE;
   PEPROCESS process;
+  PFILE_OBJECT fileObject;
   NTSTATUS status;
 
+  UNREFERENCED_PARAMETER(FltObjects);
   UNREFERENCED_PARAMETER(CompletionContext);
+
   PAGED_CODE();
 
   //
@@ -764,22 +782,32 @@ FswPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
   //  lock, so the overwhelming majority of creates on the machine leave the
   //  filter within a handful of instructions.
   //
-  if (!FLT_IS_IRP_OPERATION(Data) || Data->RequestorMode != UserMode ||
+  if (ReadNoFence(&Globals.ActiveDistributionCount) == 0 ||
+      !FLT_IS_IRP_OPERATION(Data) || Data->RequestorMode != UserMode ||
       KeGetCurrentIrql() != PASSIVE_LEVEL ||
       FlagOn(Data->Iopb->OperationFlags, SL_OPEN_PAGING_FILE) ||
-      FlagOn(Data->Iopb->TargetFileObject->Flags, FO_VOLUME_OPEN) ||
       FlagOn(Data->Iopb->Parameters.Create.Options, FILE_OPEN_BY_FILE_ID)) {
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
   }
-  if (FltObjects->FileObject == NULL ||
-      FltObjects->FileObject->RelatedFileObject != NULL) {
+  fileObject = Data->Iopb->TargetFileObject;
+  if (fileObject == NULL || fileObject->RelatedFileObject != NULL ||
+      FlagOn(fileObject->Flags, FO_VOLUME_OPEN)) {
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+  }
+  //
+  //  Because RelatedFileObject is NULL, FileName is already volume-relative.
+  //  Split the namespace prefix before calling FltGetFileNameInformation so
+  //  non-\fwdslash\ opens never pay for a FltMgr name query.
+  //
+  if (!FswSplitNamespace(&fileObject->FileName, &firstComponent, &remainder) ||
+      !FswIsCandidateDistribution(&firstComponent)) {
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
   }
 
   //
-  //  Stage 2 - the name.  This runs before any token work: a token reference
-  //  plus a SeQueryInformationToken allocation on every create was the
-  //  filter's whole cost on paths it never touches.
+  //  Stage 2 - the name.  Only paths that already matched `\fwdslash\<distro>`
+  //  reach FltGetFileNameInformation to obtain the canonical volume name and
+  //  re-validate the parsed volume-relative name.
   //
   status = FltGetFileNameInformation(Data,
                                      FLT_FILE_NAME_OPENED |
@@ -818,11 +846,12 @@ FswPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
 
   //
   //  Stage 4 - rewrite.  An empty remainder is the distribution root and
-  //  produces `\??\UNC\wsl.localhost\<distro>` with no trailing separator.
+  //  produces `\GLOBAL??\UNC\wsl.localhost\<distro>` with no trailing
+  //  separator.
   //
   status = FswBuildTargetName(&firstComponent, &remainder, &targetName);
   if (NT_SUCCESS(status)) {
-    status = IoReplaceFileObjectName(FltObjects->FileObject,
+    status = IoReplaceFileObjectName(fileObject,
                                      targetName.Buffer, targetName.Length);
     ExFreePoolWithTag(targetName.Buffer, FSW_POOL_TAG);
   }
@@ -967,6 +996,8 @@ FswPortMessage(_In_opt_ PVOID PortCookie,
         *ReturnOutputBufferLength = sizeof(ULONG);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
         *ReturnOutputBufferLength = 0;
+        ExFreePoolWithTag(message, FSW_POOL_TAG);
+        return STATUS_INVALID_USER_BUFFER;
       }
     }
     ExFreePoolWithTag(message, FSW_POOL_TAG);
@@ -1038,6 +1069,7 @@ FswPortMessage(_In_opt_ PVOID PortCookie,
     status = STATUS_REVISION_MISMATCH;
   } else if (NT_SUCCESS(status) && message->Operation == FswOperationClearMappings) {
     RtlZeroMemory(slot, sizeof(*slot));
+    FswUpdateActiveDistributionCountLocked();
   } else if (NT_SUCCESS(status)) {
     RtlZeroMemory(slot, sizeof(*slot));
     slot->Owner = context;
@@ -1057,6 +1089,7 @@ FswPortMessage(_In_opt_ PVOID PortCookie,
     RtlCopyMemory(slot->Distributions, message->Distributions,
                   message->DistributionCount *
                       sizeof(message->Distributions[0]));
+    FswUpdateActiveDistributionCountLocked();
   }
   ExReleasePushLockExclusive(&Globals.MappingsLock);
   KeLeaveCriticalRegion();

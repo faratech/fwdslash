@@ -22,12 +22,13 @@
 
 use super::install_control::{
     AppInstallManager, AppInstallOptions, AppInstallState, AppInstallationToastNotificationMode,
+    IAppInstallManager4, IAppInstallManager6, IAppInstallOptions2,
 };
 use super::{
     EXIT_AVAILABLE, EXIT_ERROR, EXIT_NOTHING, EXIT_OK, HelperResult, Verdict, WaitPolicy, verdict,
 };
 use std::time::{Duration, Instant};
-use windows_core::HSTRING;
+use windows_core::Interface;
 use windows_future::{AsyncStatus, IAsyncOperation};
 
 /// How often the item statuses are re-read. One second is what winget uses.
@@ -192,10 +193,14 @@ fn install_options() -> Result<AppInstallOptions, Outcome> {
     // to close the running package to complete the install — which is exactly
     // why the watchdog task is registered before this function is called.
     let _ = options.SetAllowForcedAppRestart(true);
-    let _ = options
-        .SetInstallInProgressToastNotificationMode(AppInstallationToastNotificationMode::NoToast);
-    let _ = options
-        .SetCompletedInstallToastNotificationMode(AppInstallationToastNotificationMode::NoToast);
+    if let Ok(options2) = options.cast::<IAppInstallOptions2>() {
+        let _ = options2.SetInstallInProgressToastNotificationMode(
+            AppInstallationToastNotificationMode::NoToast,
+        );
+        let _ = options2.SetCompletedInstallToastNotificationMode(
+            AppInstallationToastNotificationMode::NoToast,
+        );
+    }
     // An update, never a repair: a repair would reinstall the current version.
     let _ = options.SetRepair(false);
     Ok(options)
@@ -218,8 +223,6 @@ pub fn apply_store_update_with_start(
     // of its own, so a foreground caller promised a three-minute hand-off
     // could be held for seven.
     let started = Instant::now();
-    let product = HSTRING::from(product_id);
-    let empty = HSTRING::new();
 
     let Ok(manager) = AppInstallManager::new() else {
         return Outcome::NotStarted("0x80040154".to_string());
@@ -228,14 +231,16 @@ pub fn apply_store_update_with_start(
     // The Store's queue outlives the process that filled it. An item a
     // previous attempt left there — still downloading, or parked in a
     // terminal state — would either be duplicated or shadow the new request.
-    if let Some(outcome) = reconcile_queue(&manager, &product) {
+    if let Some(outcome) = reconcile_queue(&manager, product_id) {
         return outcome;
     }
 
     // Best effort: an account that already owns the app does not need this,
     // and a store that refuses it may still install. It may not spend the
     // budget the start call and the poll still need.
-    if let Ok(operation) = manager.GetFreeUserEntitlementAsync(&product, &empty, &empty) {
+    if let Ok(manager4) = manager.cast::<IAppInstallManager4>()
+        && let Ok(operation) = manager4.GetFreeUserEntitlementAsync(product_id, "", "")
+    {
         let _ = block_on(&operation, remaining(policy, started));
     }
 
@@ -244,12 +249,15 @@ pub fn apply_store_update_with_start(
         Err(outcome) => return outcome,
     };
 
-    let clientid = HSTRING::from("fwdslash");
     if let Err(detail) = before_start() {
         return Outcome::NotStarted(detail);
     }
-    let operation = match manager
-        .StartProductInstallWithOptionsAsync(&product, &empty, &clientid, &empty, &options)
+    let manager6 = match manager.cast::<IAppInstallManager6>() {
+        Ok(manager6) => manager6,
+        Err(error) => return Outcome::NotStarted(hex(&error)),
+    };
+    let operation = match manager6
+        .StartProductInstallWithOptionsAsync(product_id, "", "fwdslash", "", &options)
     {
         Ok(operation) => operation,
         Err(error) => return Outcome::NotStarted(hex(&error)),
@@ -387,14 +395,14 @@ fn poll_items(
 /// again. `Some` is an early answer: an item the Store is still working on is
 /// adopted as [`Outcome::Queued`]. A leftover in a terminal state is cancelled
 /// (best effort) and `None` lets the caller queue afresh.
-fn reconcile_queue(manager: &AppInstallManager, product: &HSTRING) -> Option<Outcome> {
+fn reconcile_queue(manager: &AppInstallManager, product: &str) -> Option<Outcome> {
     let items = manager.AppInstallItems().ok()?;
     let count = items.Size().ok()?;
     for index in 0..count {
         let Ok(item) = items.GetAt(index) else {
             continue;
         };
-        if item.ProductId().ok().as_ref() != Some(product) {
+        if item.ProductId().ok().as_deref() != Some(product) {
             continue;
         }
         let Ok(state) = item

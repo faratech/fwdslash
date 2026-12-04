@@ -378,7 +378,10 @@ pub fn original_profile_present(existed: bool, original: &[u8], cleaned: &[u8]) 
 }
 
 fn line_trim(content: &str) -> &str {
-    content.trim()
+    // Windows PowerShell 5.1 writes UTF-8 with BOM (`\u{FEFF}`) by default.
+    // `str::trim()` does not treat U+FEFF as whitespace, so strip a leading BOM
+    // before matching fences on line 1.
+    content.trim_start_matches('\u{FEFF}').trim()
 }
 
 fn is_open_fence(content: &str) -> bool {

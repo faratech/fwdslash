@@ -175,7 +175,7 @@ fn write_contents(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()>
 }
 
 fn mark_deleted(file: &std::fs::File) -> Result<(), AdapterError> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let size = u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>())
         .map_err(|_| AdapterError::new("invalid disposition structure size"))?;
     if unsafe {

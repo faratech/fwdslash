@@ -9,35 +9,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/faratech/fwdslash"
 authors = ["Mike Fara", "Fara Technologies LLC"]
 
-# Pinned once here so a member crate can never drift onto a second windows-rs
-# generation by accident. See docs/dependencies.md for the version-island rule:
-# `windows` and `windows-sys` were deliberately NOT published at 0.100.0, so the
-# broker/CLI island (0.62/0.61) and the settings island (0.100) are separate and
-# must never meet inside one binary.
+# All windows-rs crates unified on the 0.101.0 generation.
+# See docs/dependencies.md for the single-windows-core invariant.
 [workspace.dependencies]
-windows-registry = "0.6.1"
-windows-sys = "0.61.2"
-windows = "0.62.2"
-# The three crates the `windows` 0.62 umbrella re-exports from, named directly
-# because the vendored Store bindings in crates/fsw-cli/src/update/ are
-# windows-bindgen output and spell their types as `windows_core::`,
-# `windows_future::` and `windows_collections::`. They are part of the 0.62
-# island and have to resolve to exactly what `windows` 0.62.2 itself resolves
-# to -- a second `windows-core` in one binary is two incompatible COM type
-# systems. tools/update-deps.py pins all three; see docs/dependencies.md.
-windows-core = "0.62.2"
-windows-future = "0.3.2"
-windows-collections = "0.3.2"
+windows-registry = "0.101.0"
+windows-sys = "0.101.0"
+windows = "0.101.0"
+windows-core = "0.101.0"
+windows-future = "0.101.0"
+windows-collections = "0.101.0"
 # Pinned once here; two [build-dependencies] copies drifted as literals before.
-# windows-registry is island-pinned at 0.6 -- see docs/dependencies.md and
-# tools/update-deps.py's ISLAND_PINNED list.
 embed-resource = "3.0.12"
 
 [profile.release]

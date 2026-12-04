@@ -96,8 +96,8 @@ pub fn write_result(result: &HelperResult) {
         HelperResult::Paused => "paused".to_string(),
         HelperResult::Error(code) => format!("error:{code}"),
     };
-    let _ = std::fs::write(
-        directory.join(fsw_core::update::UPDATE_RESULT_FILE),
+    let _ = crate::adapters::write_atomic(
+        &directory.join(fsw_core::update::UPDATE_RESULT_FILE),
         text.as_bytes(),
     );
 }

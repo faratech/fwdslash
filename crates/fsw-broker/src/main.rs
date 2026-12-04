@@ -19,7 +19,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -37,7 +37,7 @@ use windows::core::{BOOL, BSTR, Interface};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -67,11 +67,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK,
     HICON, HWND_MESSAGE, IDC_ARROW, KBDLLHOOKSTRUCT, KillTimer, LLKHF_LOWER_IL_INJECTED, LLKHF_UP,
     LoadCursorW, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-    MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage, PostThreadMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetMenuDefaultItem, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_KEYUP, WM_LBUTTONDBLCLK,
+    MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSEXW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
@@ -517,17 +517,24 @@ fn copy_wide_truncated(destination: &mut [u16], source: &[u16]) {
 }
 
 fn log_diagnostic(msg: &str) {
-    if let Ok(path) = std::env::var("FSW_DIAGNOSTIC_LOG")
-        && !path.is_empty()
+    use std::io::Write;
+    static LOG_PATH: OnceLock<Option<String>> = OnceLock::new();
+    let Some(path) = LOG_PATH
+        .get_or_init(|| {
+            std::env::var("FSW_DIAGNOSTIC_LOG")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .as_deref()
+    else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
     {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(f, "{msg}");
-        }
+        let _ = writeln!(f, "{msg}");
     }
 }
 
@@ -554,7 +561,7 @@ fn process_image(process: HANDLE) -> Option<String> {
         Some(
             std::fs::canonicalize(&image)
                 .ok()
-                .map_or(image.clone(), |path| path.to_string_lossy().into_owned()),
+                .map_or_else(|| image, |path| path.to_string_lossy().into_owned()),
         )
     }
 }
@@ -657,11 +664,8 @@ fn attest_foreground_identity(foreground: HWND) -> Option<(u32, String, Option<S
         let integrity_level = integrity_level?;
 
         let mut session_id = 0u32;
-        let mut own_session = 0u32;
-        if ProcessIdToSessionId(pid, &raw mut session_id) == 0
-            || ProcessIdToSessionId(std::process::id(), &raw mut own_session) == 0
-            || session_id != own_session
-        {
+        let own_session = own_session_id()?;
+        if ProcessIdToSessionId(pid, &raw mut session_id) == 0 || session_id != own_session {
             log_diagnostic(&format!(
                 "event=foreground_rejected pid={pid} reason=session"
             ));
@@ -698,8 +702,19 @@ fn trusted_windows_search_integrity(level: u32) -> bool {
     matches!(level, LOW_INTEGRITY_LEVEL | MEDIUM_INTEGRITY_LEVEL)
 }
 
+fn own_session_id() -> Option<u32> {
+    static OWN_SESSION: OnceLock<Option<u32>> = OnceLock::new();
+    *OWN_SESSION.get_or_init(|| {
+        let mut session_id = 0u32;
+        (unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session_id) } != 0)
+            .then_some(session_id)
+    })
+}
+
 fn equal_integrity(level: u32) -> bool {
-    process_integrity_level(unsafe { GetCurrentProcess() }) == Some(level)
+    static OWN_INTEGRITY: OnceLock<Option<u32>> = OnceLock::new();
+    *OWN_INTEGRITY.get_or_init(|| process_integrity_level(unsafe { GetCurrentProcess() }))
+        == Some(level)
 }
 
 fn attest_foreground_surface(foreground: HWND) -> Option<TrustedSurface> {
@@ -843,7 +858,13 @@ fn read_focused_value(focused: &IUIAutomationElement) -> Option<String> {
         if let Ok(variant) = focused.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
             && variant.vt() == VT_BSTR
         {
-            let s = variant.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
+            let s = variant
+                .Anonymous
+                .Anonymous
+                .Anonymous
+                .bstrVal
+                .display()
+                .to_string();
             if !s.is_empty() {
                 return Some(s);
             }
@@ -853,7 +874,7 @@ fn read_focused_value(focused: &IUIAutomationElement) -> Option<String> {
             UIA_LegacyIAccessiblePatternId,
         ) && let Ok(bstr) = legacy.CurrentValue()
         {
-            let s = bstr.to_string();
+            let s = bstr.display().to_string();
             if !s.is_empty() {
                 return Some(s);
             }
@@ -1005,10 +1026,11 @@ fn focused_belongs_to_surface(focused: &IUIAutomationElement, surface: &TrustedS
 }
 
 fn is_browser_address_bar(focused: &IUIAutomationElement) -> bool {
-    let name = unsafe { focused.CurrentName() }.map_or_default(|value| value.to_string());
-    let id = unsafe { focused.CurrentAutomationId() }.map_or_default(|value| value.to_string());
-    let accelerator =
-        unsafe { focused.CurrentAcceleratorKey() }.map_or_default(|value| value.to_string());
+    let name = unsafe { focused.CurrentName() }.map_or_default(|value| value.display().to_string());
+    let id = unsafe { focused.CurrentAutomationId() }
+        .map_or_default(|value| value.display().to_string());
+    let accelerator = unsafe { focused.CurrentAcceleratorKey() }
+        .map_or_default(|value| value.display().to_string());
     let (stable, named) = address_identity(&name, &id, &accelerator);
     if !stable && !named {
         return false;
@@ -1090,7 +1112,9 @@ fn invalidate_cached_browser_surface(window: HWND) {
 }
 
 fn cached_browser_surface(foreground: HWND) -> Option<TrustedSurface> {
-    if CACHED_BROWSER_FOREGROUND.load(Ordering::Acquire) != foreground as isize {
+    if foreground.is_null()
+        || CACHED_BROWSER_FOREGROUND.load(Ordering::Acquire) != foreground as isize
+    {
         return None;
     }
     DISCOVERED_BROWSER_SURFACE.lock().ok().and_then(|cached| {
@@ -1157,6 +1181,23 @@ fn process_cached_browser_enter(foreground: HWND, generation: u64) {
     process_enter_request(&surface, generation);
 }
 
+fn window_class_matches_any(hwnd: HWND, candidates: &[&str]) -> bool {
+    let mut class_buf = [0u16; 64];
+    let Ok(capacity) = i32::try_from(class_buf.len()) else {
+        return false;
+    };
+    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), capacity) };
+    let class_len = usize::try_from(class_len).unwrap_or(0).min(class_buf.len());
+    let chars = class_buf.get(..class_len).unwrap_or(&[]);
+    candidates.iter().copied().any(|expected| {
+        expected.len() == chars.len()
+            && expected
+                .bytes()
+                .zip(chars)
+                .all(|(e, c)| u8::try_from(*c).is_ok_and(|c| e.eq_ignore_ascii_case(&c)))
+    })
+}
+
 unsafe extern "system" fn browser_discovery_event_proc(
     _hook: isize,
     _event: u32,
@@ -1173,26 +1214,15 @@ unsafe extern "system" fn browser_discovery_event_proc(
     // desktop-wide focus stream would otherwise wake the worker (and its
     // process/UIA probes) for every unrelated window focus change — a pure
     // energy and CPU cost. Class comparison runs on the stack, no allocation.
-    let mut class_buf = [0u16; 64];
-    let Ok(capacity) = i32::try_from(class_buf.len()) else {
-        return;
-    };
-    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), capacity) };
-    let class_len = usize::try_from(class_len).unwrap_or(0).min(class_buf.len());
-    let is_browser_engine = {
-        let chars = class_buf.get(..class_len).unwrap_or(&[]);
-        let matches_ci = |expected: &str| {
-            expected.len() == chars.len()
-                && expected
-                    .bytes()
-                    .zip(chars)
-                    .all(|(e, c)| u8::try_from(*c).is_ok_and(|c| e.eq_ignore_ascii_case(&c)))
-        };
-        // The same list as `browser_window_class`, matched without allocating:
-        // this runs on the discovery path with the raw wide-char buffer.
-        BROWSER_WINDOW_CLASSES.iter().copied().any(matches_ci)
-    };
+    let is_browser_engine = window_class_matches_any(hwnd, &BROWSER_WINDOW_CLASSES);
+    let cached = CACHED_BROWSER_FOREGROUND.load(Ordering::Acquire);
     if !is_browser_engine {
+        if cached != 0 {
+            let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+            if root.is_null() || root as isize != cached {
+                CACHED_BROWSER_FOREGROUND.store(0, Ordering::Release);
+            }
+        }
         return;
     }
     // Focus and foreground are asynchronous with physical input. An event from
@@ -1201,7 +1231,6 @@ unsafe extern "system" fn browser_discovery_event_proc(
     // same frame) would tear down the cache the hook is mid-way through using.
     // Either way the worker re-proves the address bar, and `probe_browser_surface`
     // invalidates when the new focus is not one (issue #122).
-    let cached = CACHED_BROWSER_FOREGROUND.load(Ordering::Acquire);
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     if cached == 0 || root.is_null() || root as isize != cached {
         CACHED_BROWSER_FOREGROUND.store(0, Ordering::Release);
@@ -1417,15 +1446,14 @@ fn request_control_is_current(
     let Ok(current) = (unsafe { automation.GetFocusedElement() }) else {
         return false;
     };
-    if !unsafe { automation.CompareElements(focused, &current) }.is_ok_and(BOOL::as_bool)
-        || !focused_belongs_to_surface(&current, surface)
-    {
+    if !unsafe { automation.CompareElements(focused, &current) }.is_ok_and(BOOL::as_bool) {
         log_diagnostic("event=enter_dropped_control_changed");
         return false;
     }
     // The same UIA element can change its role, password flag or writable
     // state while a path is being resolved. Re-prove the surface's complete
-    // editable-path predicate before sampling text or using a sink.
+    // editable-path predicate (which includes `focused_belongs_to_surface`)
+    // before sampling text or using a sink.
     if trusted_editable_value_pattern(&current, surface).is_none() {
         log_diagnostic("event=enter_dropped_control_rejected");
         return false;
@@ -1590,9 +1618,25 @@ fn browser_capture_sample(
 /// not pump *posted* messages: a nested `PROCESS_ENTER` dispatched from inside
 /// a capture would re-enter this transaction.
 fn wait_pumping_sent_messages(ms: u64) {
-    let ms = u32::try_from(ms).unwrap_or(u32::MAX);
-    unsafe {
-        MsgWaitForMultipleObjectsEx(0, std::ptr::null(), ms, QS_SENDMESSAGE, 0);
+    let deadline = unsafe { GetTickCount64() }.saturating_add(ms);
+    loop {
+        let remaining = deadline.saturating_sub(unsafe { GetTickCount64() });
+        if remaining == 0 {
+            break;
+        }
+        let wait_ms = u32::try_from(remaining).unwrap_or(u32::MAX);
+        let wait =
+            unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), wait_ms, QS_SENDMESSAGE, 0) };
+        if wait == WAIT_OBJECT_0 {
+            // `MsgWaitForMultipleObjectsEx` wakes on pending sent messages but
+            // does not dispatch them; `PeekMessageW(..., PM_NOREMOVE)`
+            // dispatches inbound sent COM/UIA messages without dequeuing posted
+            // messages such as `PROCESS_ENTER`.
+            let mut msg = MSG::default();
+            unsafe { PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+        } else {
+            break;
+        }
     }
 }
 
@@ -1913,12 +1957,14 @@ fn input_can_drive_broker(flags: u32) -> bool {
 /// reads) that must not run per-Enter: a low-level hook past
 /// `LowLevelHooksTimeout` is removed by Windows without notice.
 fn is_candidate_foreground_class(foreground: HWND) -> bool {
-    let class = window_class(foreground);
-    eq_ignore_case(&class, "CabinetWClass")
-        || eq_ignore_case(&class, "ExploreWClass")
-        || eq_ignore_case(&class, "#32770")
-        || eq_ignore_case(&class, "Windows.UI.Core.CoreWindow")
-        || browser_window_class(&class)
+    const CANDIDATE_CLASSES: &[&str] = &[
+        "CabinetWClass",
+        "ExploreWClass",
+        "#32770",
+        "Windows.UI.Core.CoreWindow",
+    ];
+    window_class_matches_any(foreground, CANDIDATE_CLASSES)
+        || window_class_matches_any(foreground, &BROWSER_WINDOW_CLASSES)
 }
 
 unsafe extern "system" fn low_level_keyboard_proc(
@@ -1934,13 +1980,20 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let key_up = wparam == WM_KEYUP as usize
         || wparam == WM_SYSKEYUP as usize
         || (key.flags & LLKHF_UP) != 0;
+    let is_enter = key.vkCode == u32::from(VK_RETURN);
+    let is_enter_repeat = is_enter && !key_up && ENTER_DOWN.load(Ordering::Relaxed);
     // The browser worker waits briefly for an omnibox value to settle. Any
     // later ordinary/same-integrity injected key cancels that stale request;
-    // our marked replay is excluded so it cannot cancel itself.
-    if !key_up && key.dwExtraInfo != REPLAY_MARKER {
+    // our marked replay, lower-IL injected keys, and held-Enter auto-repeats
+    // are excluded so they cannot cancel an in-flight Enter transaction.
+    if !key_up
+        && key.dwExtraInfo != REPLAY_MARKER
+        && input_can_drive_broker(key.flags)
+        && !is_enter_repeat
+    {
         KEYDOWN_GENERATION.fetch_add(1, Ordering::Release);
     }
-    if key.vkCode != u32::from(VK_RETURN) || key.dwExtraInfo == REPLAY_MARKER {
+    if !is_enter || key.dwExtraInfo == REPLAY_MARKER {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
     }
 
@@ -1969,6 +2022,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
     }
 
     let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+    }
     // The E2E instance may run beside the Store-installed broker. It must
     // never suppress or translate input outside the exact browser HWND/PID
     // that its harness supplied before startup.
@@ -2325,7 +2381,9 @@ fn filter_mapping_message(mappings: &FilterMappings, generation: u64) -> Option<
     for (destination, name) in msg.distributions.iter_mut().zip(&mappings.distributions) {
         let wide = to_u16_vec(name);
         // Preserve the existing bounded distribution publication contract.
-        let truncated = wide.len() >= destination.len();
+        // `wide` includes the trailing NUL, so `wide.len() == destination.len()`
+        // fits with its NUL terminator without truncation.
+        let truncated = wide.len() > destination.len();
         copy_wide_truncated(destination, &wide);
         if truncated {
             log_diagnostic("event=filter_distribution_name_truncated");
@@ -2366,9 +2424,9 @@ fn publish_filter_mappings(force: bool) {
         // Ordinal case-insensitive sort. The driver receives this array in
         // order, so the comparison has to agree.
         distros.sort_by(|a, b| {
-            let a_folded: Vec<char> = a.chars().flat_map(char::to_uppercase).collect();
-            let b_folded: Vec<char> = b.chars().flat_map(char::to_uppercase).collect();
-            a_folded.cmp(&b_folded)
+            a.chars()
+                .flat_map(char::to_uppercase)
+                .cmp(b.chars().flat_map(char::to_uppercase))
         });
         distros
     };
@@ -3142,14 +3200,16 @@ fn maybe_start_update_cycle() {
         BROKER_START_MS.load(Ordering::Relaxed),
         LAST_UPDATE_TICK_MS.load(Ordering::Relaxed),
     );
-    let allowed =
-        update::update_check_allowed(has_package_identity(), update::read_auto_update_enabled());
+    // Check cheap atomics and elapsed interval before touching AppX/registry.
     if !update_cycle_due(
         UPDATE_RUNNING.load(Ordering::Acquire),
         age,
         WORKER_BUSY.load(Ordering::Acquire),
-        allowed,
+        true,
     ) {
+        return;
+    }
+    if !update::update_check_allowed(has_package_identity(), update::read_auto_update_enabled()) {
         return;
     }
 
@@ -3289,7 +3349,7 @@ fn open_settings_section(section: &str) {
             return;
         };
         exec.cbSize = exec_size;
-        exec.fMask = SEE_MASK_FLAG_NO_UI;
+        exec.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_ASYNCOK;
         exec.lpVerb = wide_verb.as_ptr();
         exec.lpFile = wide_file.as_ptr();
         exec.lpParameters = wide_arg.as_ptr();
@@ -3308,6 +3368,9 @@ fn open_settings_section(section: &str) {
 /// from, so a click resolves to the name that was on screen.
 fn build_distributions_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
     let submenu = unsafe { CreatePopupMenu() };
+    if submenu.is_null() {
+        return submenu;
+    }
     let distributions = list_registered_distributions();
     let listed = distributions.len().min(MENU_DISTRO_MAX);
     if listed == 0 {
@@ -3337,6 +3400,9 @@ fn build_integrations_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HME
     let s_ps7 = to_u16_vec("PowerShell 7");
     unsafe {
         let submenu = CreatePopupMenu();
+        if submenu.is_null() {
+            return submenu;
+        }
         AppendMenuW(
             submenu,
             MF_STRING,
@@ -3358,6 +3424,9 @@ fn build_integrations_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HME
 fn show_tray_menu(window: HWND, anchor: POINT) {
     unsafe {
         let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
 
         let s_settings = to_u16_vec("Open settings");
         let s_enabled = to_u16_vec("Enabled");
@@ -3385,18 +3454,28 @@ fn show_tray_menu(window: HWND, anchor: POINT) {
             MENU_OPEN_ROOT as usize,
             s_open_root.as_ptr(),
         );
-        AppendMenuW(
-            menu,
-            MF_POPUP,
-            build_distributions_menu() as usize,
-            s_open_distro.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_POPUP,
-            build_integrations_menu() as usize,
-            s_integrations.as_ptr(),
-        );
+        let distros_menu = build_distributions_menu();
+        if !distros_menu.is_null()
+            && AppendMenuW(
+                menu,
+                MF_POPUP,
+                distros_menu as usize,
+                s_open_distro.as_ptr(),
+            ) == 0
+        {
+            DestroyMenu(distros_menu);
+        }
+        let integrations_menu = build_integrations_menu();
+        if !integrations_menu.is_null()
+            && AppendMenuW(
+                menu,
+                MF_POPUP,
+                integrations_menu as usize,
+                s_integrations.as_ptr(),
+            ) == 0
+        {
+            DestroyMenu(integrations_menu);
+        }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(
@@ -3588,7 +3667,7 @@ unsafe extern "system" fn worker_proc(
             if lparam != 0 {
                 // Ownership was handed over by `request_open_path`.
                 let path = unsafe { Box::from_raw(lparam as *mut String) };
-                if !perform_navigation(&NavigationAction::OpenDirectory((*path).clone())) {
+                if !perform_navigation(&NavigationAction::OpenDirectory(*path)) {
                     show_notification("Windows could not open the location.", NIIF_ERROR);
                 }
             }
@@ -3645,7 +3724,7 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
-        message if message == taskbar_created_message() => {
+        message if message != 0 && message == taskbar_created_message() => {
             if !integration_test_mode() {
                 ICON_ADDED.store(false, Ordering::Relaxed);
                 add_tray_icon(window);
@@ -4374,9 +4453,13 @@ mod tests {
             {
                 candidates.push(format!(
                     "name={:?} id={:?} accelerator={:?} pid={} belongs={} address={} editable={}",
-                    unsafe { element.CurrentName()? }.to_string(),
-                    unsafe { element.CurrentAutomationId()? }.to_string(),
-                    unsafe { element.CurrentAcceleratorKey()? }.to_string(),
+                    unsafe { element.CurrentName()? }.display().to_string(),
+                    unsafe { element.CurrentAutomationId()? }
+                        .display()
+                        .to_string(),
+                    unsafe { element.CurrentAcceleratorKey()? }
+                        .display()
+                        .to_string(),
                     unsafe { element.CurrentProcessId()? },
                     super::focused_belongs_to_surface(&element, &surface),
                     super::is_browser_address_bar(&element),
@@ -4393,7 +4476,7 @@ mod tests {
         unsafe { focused.SetFocus()? };
         let pattern = super::trusted_editable_value_pattern(&focused, &surface)
             .ok_or("discovered address bar lost its trust binding")?;
-        let original = unsafe { pattern.CurrentValue()? }.to_string();
+        let original = unsafe { pattern.CurrentValue()? }.display().to_string();
         let snapshot = fsw_core::Snapshot::current();
         let distribution = snapshot
             .distributions
@@ -4414,7 +4497,7 @@ mod tests {
             super::KEYDOWN_GENERATION.load(std::sync::atomic::Ordering::Acquire),
         );
         super::CAPTURE_REPLAY_ENTER.store(false, std::sync::atomic::Ordering::Release);
-        let written = unsafe { pattern.CurrentValue()? }.to_string();
+        let written = unsafe { pattern.CurrentValue()? }.display().to_string();
         let restored = super::set_pattern_value(&pattern, &original);
         if written != expected {
             return Err(format!(
@@ -4505,7 +4588,10 @@ mod tests {
             !unsafe { pattern.CurrentIsReadOnly()? }.as_bool(),
             "the fake must expose a writable native UIA ValuePattern"
         );
-        assert_eq!(unsafe { pattern.CurrentValue()? }.to_string(), input);
+        assert_eq!(
+            unsafe { pattern.CurrentValue()? }.display().to_string(),
+            input
+        );
         assert!(
             super::attest_foreground_surface(hwnd).is_none(),
             "production attestation must reject the Low-IL Search-class impersonator"
@@ -4534,7 +4620,7 @@ mod tests {
         super::SUPPRESS_ENTER_UP.store(previous_suppress, std::sync::atomic::Ordering::Release);
         std::thread::sleep(std::time::Duration::from_millis(250));
         assert_eq!(
-            unsafe { pattern.CurrentValue()? }.to_string(),
+            unsafe { pattern.CurrentValue()? }.display().to_string(),
             input,
             "the rejected UIA edit was mutated by the keyboard handling boundary"
         );

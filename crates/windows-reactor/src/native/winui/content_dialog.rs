@@ -1,408 +1,496 @@
 use super::*;
 
-#[derive(Default)]
-pub(super) struct ContentDialogScheduler {
-    dialogs: HashMap<NodeId, ContentDialogLifecycle>,
-    next_generation: u64,
-    request_order: u64,
-}
-
-pub(super) enum ContentDialogAction {
-    None,
-    WaitForRoot(u64),
-    Hide(bindings::ContentDialog),
-}
-
-struct ContentDialogLifecycle {
-    dialog: bindings::ContentDialog,
+struct NativeContentDialogState {
+    value: native::ContentDialog,
+    owner: Option<ObjectId>,
     desired_open: bool,
-    generation: u64,
-    pending: bool,
+    root: Option<native::XamlRoot>,
+    loaded: Option<windows_core::EventRevoker>,
+    theme_changed: Option<windows_core::EventRevoker>,
+    pending_generation: Option<u64>,
+    suppress_generation: Option<u64>,
     queued: bool,
-    request_order: u64,
     retired: bool,
-    revision: u32,
-    root_loaded: Option<windows_core::EventRevoker>,
-    subscription: Option<NativeSubscription>,
-    suppress_callback: bool,
-    xaml_root: Option<XamlRoot>,
+    retained_handle: Option<GeneratedContentDialog>,
 }
 
-#[cfg(feature = "test")]
-#[derive(Debug)]
-pub(crate) struct LiveContentDialogState {
-    pub(crate) desired_open: bool,
-    pub(crate) generation: u64,
-    pub(crate) node: NodeId,
-    pub(crate) pending: bool,
-    pub(crate) queued: bool,
+struct NativeContentDialogRoot {
+    root: native::XamlRoot,
+    schedule: ContentDialogSchedule,
 }
 
-impl ContentDialogScheduler {
-    pub(super) fn contains(&self, node: NodeId) -> bool {
-        self.dialogs.contains_key(&node)
+#[derive(Default)]
+pub(super) struct ContentDialogSchedule {
+    pub(super) active: Option<(ObjectId, u64)>,
+    queue: VecDeque<ObjectId>,
+}
+
+impl ContentDialogSchedule {
+    pub(super) fn enqueue(&mut self, dialog: ObjectId) {
+        if !self.queue.contains(&dialog) {
+            self.queue.push_back(dialog);
+        }
     }
 
-    pub(super) fn create(&mut self, node: NodeId, dialog: bindings::ContentDialog) {
-        self.next_generation += 1;
+    pub(super) fn cancel(&mut self, dialog: ObjectId) {
+        self.queue.retain(|current| *current != dialog);
+    }
+
+    pub(super) fn next(&mut self) -> Option<ObjectId> {
+        self.queue.pop_front()
+    }
+
+    pub(super) fn begin(&mut self, dialog: ObjectId, generation: u64) {
+        self.active = Some((dialog, generation));
+    }
+
+    pub(super) fn complete(&mut self, dialog: ObjectId, generation: u64) -> bool {
+        if self.active != Some((dialog, generation)) {
+            return false;
+        }
+        self.active = None;
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NativeContentDialogScheduler {
+    dialogs: HashMap<ObjectId, NativeContentDialogState>,
+    roots: Vec<NativeContentDialogRoot>,
+    next_generation: u64,
+}
+
+impl NativeContentDialogScheduler {
+    pub(super) fn create(&mut self, object: ObjectId, value: native::ContentDialog) {
         self.dialogs.insert(
-            node,
-            ContentDialogLifecycle {
-                dialog,
+            object,
+            NativeContentDialogState {
+                value,
+                owner: None,
                 desired_open: false,
-                generation: self.next_generation,
-                pending: false,
+                root: None,
+                loaded: None,
+                theme_changed: None,
+                pending_generation: None,
+                suppress_generation: None,
                 queued: false,
-                request_order: 0,
                 retired: false,
-                revision: 0,
-                root_loaded: None,
-                subscription: None,
-                suppress_callback: false,
-                xaml_root: None,
+                retained_handle: None,
             },
         );
     }
 
-    pub(super) fn set_open(
-        &mut self,
-        node: NodeId,
-        open: bool,
-        xaml_root: Option<XamlRoot>,
-    ) -> Result<ContentDialogAction, RuntimeError> {
-        let occupied = xaml_root
-            .as_ref()
-            .is_some_and(|root| self.root_occupied(root, Some(node)));
+    fn root_index(&self, root: &native::XamlRoot) -> Option<usize> {
+        self.roots.iter().position(|state| state.root == *root)
+    }
+
+    fn ensure_root(&mut self, root: native::XamlRoot) -> usize {
+        if let Some(index) = self.root_index(&root) {
+            index
+        } else {
+            self.roots.push(NativeContentDialogRoot {
+                root,
+                schedule: ContentDialogSchedule::default(),
+            });
+            self.roots.len() - 1
+        }
+    }
+
+    fn remove_from_queues(&mut self, dialog: ObjectId) {
+        for root in &mut self.roots {
+            root.schedule.cancel(dialog);
+        }
+        if let Some(state) = self.dialogs.get_mut(&dialog) {
+            state.queued = false;
+        }
+    }
+
+    fn set_root(&mut self, dialog: ObjectId, root: native::XamlRoot) -> Result<(), WinUiError> {
+        self.remove_from_queues(dialog);
         let state = self
             .dialogs
-            .get_mut(&node)
-            .ok_or(RuntimeError::MissingNode(node))?;
+            .get_mut(&dialog)
+            .ok_or(WinUiError::MissingObject(dialog))?;
+        state
+            .value
+            .cast::<native::IUIElement>()?
+            .SetXamlRoot(&root)?;
+        state.root = Some(root);
+        state.loaded = None;
+        if state.desired_open && state.pending_generation.is_none() {
+            self.enqueue(dialog)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue(&mut self, dialog: ObjectId) -> Result<(), WinUiError> {
+        let root = self
+            .dialogs
+            .get(&dialog)
+            .ok_or(WinUiError::MissingObject(dialog))?
+            .root
+            .clone();
+        let Some(root) = root else {
+            return Ok(());
+        };
+        let index = self.ensure_root(root);
+        self.roots[index].schedule.enqueue(dialog);
+        self.dialogs.get_mut(&dialog).unwrap().queued = true;
+        Ok(())
+    }
+
+    fn set_open(
+        &mut self,
+        dialog: ObjectId,
+        open: bool,
+    ) -> Result<Option<native::ContentDialog>, WinUiError> {
+        let state = self
+            .dialogs
+            .get_mut(&dialog)
+            .ok_or(WinUiError::MissingObject(dialog))?;
         if state.desired_open == open {
-            return Ok(ContentDialogAction::None);
+            return Ok(None);
         }
         state.desired_open = open;
-        if open {
-            if let Some(xaml_root) = xaml_root {
-                state.xaml_root = Some(xaml_root.clone());
-                state
-                    .dialog
-                    .cast::<IUIElement>()
-                    .and_then(|dialog| dialog.SetXamlRoot(&xaml_root))
-                    .map_err(native_error)?;
+        if !open {
+            let pending = state.pending_generation;
+            let value = state.value.clone();
+            self.remove_from_queues(dialog);
+            if let Some(generation) = pending {
+                self.dialogs.get_mut(&dialog).unwrap().suppress_generation = Some(generation);
+                return Ok(Some(value));
             }
-            if state.xaml_root.is_none() {
-                Self::assign_request_order(&mut self.request_order, state);
-                return Ok(ContentDialogAction::WaitForRoot(state.generation));
-            }
-            if state.pending || occupied {
-                Self::enqueue(&mut self.request_order, state);
-            } else {
-                Self::show_now(state)?;
-            }
-        } else {
-            state.queued = false;
-            state.root_loaded = None;
-            if state.pending {
-                state.suppress_callback = true;
-                return Ok(ContentDialogAction::Hide(state.dialog.clone()));
-            }
+            return Ok(None);
         }
-        Ok(ContentDialogAction::None)
+        if state.pending_generation.is_some() {
+            self.enqueue(dialog)?;
+            return Ok(None);
+        }
+        self.enqueue(dialog)?;
+        self.start_next_for_dialog(dialog)?;
+        Ok(None)
     }
 
-    pub(super) fn set_root_loaded(
-        &mut self,
-        node: NodeId,
-        loaded: windows_core::EventRevoker,
-    ) -> Result<(), RuntimeError> {
-        self.dialogs
-            .get_mut(&node)
-            .ok_or(RuntimeError::MissingNode(node))?
-            .root_loaded = Some(loaded);
-        Ok(())
-    }
-
-    pub(super) fn root_ready(
-        &mut self,
-        node: NodeId,
-        generation: u64,
-        xaml_root: XamlRoot,
-    ) -> Result<(), RuntimeError> {
-        let occupied = self.root_occupied(&xaml_root, Some(node));
-        let Some(state) = self.dialogs.get_mut(&node) else {
+    fn start_next_for_dialog(&mut self, dialog: ObjectId) -> Result<(), WinUiError> {
+        let Some(root) = self
+            .dialogs
+            .get(&dialog)
+            .and_then(|state| state.root.clone())
+        else {
             return Ok(());
         };
-        if state.generation != generation || !state.desired_open || state.retired {
+        self.start_next(&root)
+    }
+
+    fn start_next(&mut self, root: &native::XamlRoot) -> Result<(), WinUiError> {
+        let Some(index) = self.root_index(root) else {
+            return Ok(());
+        };
+        if self.roots[index].schedule.active.is_some() {
             return Ok(());
         }
-        state.xaml_root = Some(xaml_root.clone());
-        state
-            .dialog
-            .cast::<IUIElement>()
-            .and_then(|dialog| dialog.SetXamlRoot(&xaml_root))
-            .map_err(native_error)?;
-        if occupied {
-            state.queued = true;
-        } else {
-            Self::show_now(state)?;
+        while let Some(dialog) = self.roots[index].schedule.next() {
+            let eligible = self.dialogs.get(&dialog).is_some_and(|state| {
+                state.desired_open
+                    && !state.retired
+                    && state.pending_generation.is_none()
+                    && state.root.as_ref().is_some_and(|current| current == root)
+            });
+            if !eligible {
+                if let Some(state) = self.dialogs.get_mut(&dialog) {
+                    state.queued = false;
+                }
+                continue;
+            }
+            self.next_generation = self.next_generation.wrapping_add(1);
+            let generation = self.next_generation;
+            let value = {
+                let state = self.dialogs.get_mut(&dialog).unwrap();
+                state.queued = false;
+                state.pending_generation = Some(generation);
+                state.suppress_generation = None;
+                state
+                    .value
+                    .cast::<native::IUIElement>()?
+                    .SetXamlRoot(root)?;
+                state.value.clone()
+            };
+            self.roots[index].schedule.begin(dialog, generation);
+            if let Err(error) = show_content_dialog(&value) {
+                self.roots[index].schedule.active = None;
+                self.dialogs.get_mut(&dialog).unwrap().pending_generation = None;
+                return Err(error);
+            }
+            break;
         }
         Ok(())
     }
 
-    pub(super) fn has_subscription(&self, node: NodeId) -> bool {
-        self.dialogs
-            .get(&node)
-            .is_some_and(|state| state.subscription.is_some())
-    }
-
-    pub(super) fn subscribe(
+    fn closed(
         &mut self,
-        node: NodeId,
-        revision: u32,
-        subscription: NativeSubscription,
-    ) -> Result<(), RuntimeError> {
+        dialog: ObjectId,
+        generation: u64,
+    ) -> Result<(bool, Option<native::XamlRoot>), WinUiError> {
         let state = self
             .dialogs
-            .get_mut(&node)
-            .ok_or(RuntimeError::MissingNode(node))?;
-        state.revision = revision;
-        state.subscription = Some(subscription);
-        Ok(())
-    }
-
-    pub(super) fn unsubscribe(
-        &mut self,
-        node: NodeId,
-        event: EventId,
-    ) -> Result<bool, RuntimeError> {
-        let Some(state) = self.dialogs.get_mut(&node) else {
-            return Ok(false);
-        };
-        if !state.pending {
-            state
-                .subscription
-                .take()
-                .ok_or(RuntimeError::MissingSubscription(node, event))?;
+            .get_mut(&dialog)
+            .ok_or(WinUiError::MissingObject(dialog))?;
+        if state.pending_generation != Some(generation) {
+            return Ok((false, None));
         }
-        Ok(true)
+        let root = state.root.clone();
+        let dispatch = state.suppress_generation != Some(generation);
+        state.pending_generation = None;
+        state.suppress_generation = None;
+        if state.desired_open && !state.retired {
+            self.enqueue(dialog)?;
+        }
+        if let Some(root) = &root
+            && let Some(index) = self.root_index(root)
+        {
+            self.roots[index].schedule.complete(dialog, generation);
+        }
+        Ok((dispatch, root))
     }
 
-    #[cfg(feature = "test")]
-    pub(super) fn subscription_count(&self) -> usize {
-        self.dialogs
-            .values()
-            .filter(|state| state.subscription.is_some())
-            .count()
-    }
-
-    #[cfg(feature = "test")]
-    pub(super) fn states(&self) -> Vec<LiveContentDialogState> {
-        let mut states = self
+    fn cleanup_retired(&mut self) {
+        let retired = self
             .dialogs
             .iter()
-            .map(|(node, state)| LiveContentDialogState {
-                desired_open: state.desired_open,
-                generation: state.generation,
-                node: *node,
-                pending: state.pending,
-                queued: state.queued,
+            .filter_map(|(object, state)| {
+                (state.retired && state.pending_generation.is_none()).then_some(*object)
             })
             .collect::<Vec<_>>();
-        states.sort_unstable_by_key(|state| state.generation);
-        states
-    }
-
-    #[cfg(feature = "test")]
-    pub(super) fn dialog(&self, node: NodeId) -> Result<bindings::ContentDialog, RuntimeError> {
-        Ok(self
-            .dialogs
-            .get(&node)
-            .ok_or(RuntimeError::MissingNode(node))?
-            .dialog
-            .clone())
-    }
-
-    fn root_occupied(&self, root: &XamlRoot, except: Option<NodeId>) -> bool {
-        self.dialogs.iter().any(|(node, state)| {
-            Some(*node) != except
-                && state.pending
-                && state
-                    .xaml_root
-                    .as_ref()
-                    .is_some_and(|current| current == root)
-        })
-    }
-
-    fn next_queued(
-        &self,
-        root: &XamlRoot,
-        preferred: Option<(NodeId, u64)>,
-    ) -> Option<(NodeId, u64)> {
-        preferred
-            .and_then(|(node, generation)| {
-                self.dialogs
-                    .get(&node)
-                    .filter(|state| {
-                        state.generation == generation && Self::eligible_for_root(state, root)
-                    })
-                    .map(|_| (node, generation))
-            })
-            .or_else(|| {
-                self.dialogs
-                    .iter()
-                    .filter(|(_, state)| Self::eligible_for_root(state, root))
-                    .min_by_key(|(_, state)| state.request_order)
-                    .map(|(node, state)| (*node, state.generation))
-            })
-    }
-
-    fn eligible_for_root(state: &ContentDialogLifecycle, root: &XamlRoot) -> bool {
-        state.desired_open
-            && !state.retired
-            && !state.pending
-            && state.queued
-            && state
-                .xaml_root
-                .as_ref()
-                .is_some_and(|current| current == root)
-    }
-
-    fn assign_request_order(request_order: &mut u64, state: &mut ContentDialogLifecycle) {
-        *request_order += 1;
-        state.request_order = *request_order;
-    }
-
-    fn enqueue(request_order: &mut u64, state: &mut ContentDialogLifecycle) {
-        state.queued = true;
-        Self::assign_request_order(request_order, state);
-    }
-
-    fn show_now(state: &mut ContentDialogLifecycle) -> Result<(), RuntimeError> {
-        state.queued = false;
-        show(&state.dialog)?;
-        state.pending = true;
-        Ok(())
-    }
-}
-
-pub(super) fn reset(scheduler: &Rc<RefCell<ContentDialogScheduler>>) {
-    let (dialogs, subscriptions) = {
-        let mut scheduler = scheduler.borrow_mut();
-        let mut dialogs = scheduler
-            .dialogs
-            .drain()
-            .map(|(_, state)| state)
-            .collect::<Vec<_>>();
-        let subscriptions = dialogs
-            .iter_mut()
-            .filter_map(|state| state.subscription.take())
-            .collect::<Vec<_>>();
-        scheduler.request_order = 0;
-        (dialogs, subscriptions)
-    };
-    drop(subscriptions);
-    for state in dialogs {
-        if state.pending {
-            _ = state.dialog.Hide();
+        for object in retired {
+            self.remove_from_queues(object);
+            self.dialogs.remove(&object);
         }
+        self.roots
+            .retain(|root| root.schedule.active.is_some() || !root.schedule.queue.is_empty());
     }
-}
 
-pub(super) fn retire(scheduler: &Rc<RefCell<ContentDialogScheduler>>, node: NodeId) {
-    let removed = {
-        let mut scheduler = scheduler.borrow_mut();
-        if let Some(dialog) = scheduler.dialogs.get_mut(&node) {
-            if dialog.pending {
-                dialog.retired = true;
-                None
-            } else {
-                scheduler.dialogs.remove(&node)
-            }
+    pub(super) fn retire(
+        &mut self,
+        dialog: ObjectId,
+        handle: GeneratedContentDialog,
+    ) -> Result<bool, WinUiError> {
+        let state = self
+            .dialogs
+            .get_mut(&dialog)
+            .ok_or(WinUiError::MissingObject(dialog))?;
+        state.retired = true;
+        state.owner = None;
+        state.loaded = None;
+        state.theme_changed = None;
+        state.desired_open = false;
+        let pending = state.pending_generation.is_some();
+        let _ = state;
+        self.remove_from_queues(dialog);
+        if pending {
+            self.dialogs.get_mut(&dialog).unwrap().retained_handle = Some(handle);
+            Ok(true)
         } else {
-            None
-        }
-    };
-    drop(removed);
-}
-
-pub(super) fn closed(
-    scheduler: &Rc<RefCell<ContentDialogScheduler>>,
-    sink: &EventSink,
-    node: NodeId,
-) -> Result<bool, RuntimeError> {
-    let (xaml_root, invoke_callback, retired) = {
-        let mut scheduler = scheduler.borrow_mut();
-        let Some(state) = scheduler.dialogs.get_mut(&node) else {
-            return Ok(false);
-        };
-        if !state.pending {
-            return Ok(false);
-        }
-        state.pending = false;
-        let invoke_callback = !state.suppress_callback;
-        state.suppress_callback = false;
-        (state.xaml_root.clone(), invoke_callback, state.retired)
-    };
-
-    let candidate = xaml_root
-        .as_ref()
-        .and_then(|root| scheduler.borrow().next_queued(root, None));
-    if let Some((candidate, generation)) = candidate {
-        let callback_sink = sink.clone();
-        let candidate_root = xaml_root.unwrap();
-        let handler = DispatcherQueueHandler::new(move || {
-            if callback_sink.current_identity.get() != Some(callback_sink.identity) {
-                return;
-            }
-            let (candidate, result) = {
-                let mut scheduler = callback_sink.content_dialogs.borrow_mut();
-                if scheduler.root_occupied(&candidate_root, None) {
-                    return;
-                }
-                let candidate = scheduler
-                    .next_queued(&candidate_root, Some((candidate, generation)))
-                    .map(|(node, _)| node);
-                let Some(candidate) = candidate else {
-                    return;
-                };
-                let state = scheduler.dialogs.get_mut(&candidate).unwrap();
-                (candidate, ContentDialogScheduler::show_now(state))
-            };
-            if let Err(error) = result {
-                let revision = callback_sink
-                    .content_dialogs
-                    .borrow()
-                    .dialogs
-                    .get(&candidate)
-                    .map_or(0, |state| state.revision);
-                callback_sink.error(candidate, EventId::ContentDialogClosed, revision, error);
-            }
-        });
-        match sink
-            .dispatcher
-            .TryEnqueueWithPriority(DispatcherQueuePriority::Normal, &handler)
-        {
-            Ok(true) => {}
-            Ok(false) => return Err(RuntimeError::DispatcherRejected),
-            Err(error) => return Err(native_error(error)),
+            self.dialogs.remove(&dialog);
+            Ok(false)
         }
     }
-    if retired {
-        let removed = scheduler.borrow_mut().dialogs.remove(&node);
-        drop(removed);
+
+    pub(super) fn reset(&mut self) -> Vec<native::ContentDialog> {
+        let mut hide = Vec::new();
+        for state in self.dialogs.values_mut() {
+            state.desired_open = false;
+            state.loaded = None;
+            state.theme_changed = None;
+            if let Some(generation) = state.pending_generation {
+                state.suppress_generation = Some(generation);
+                hide.push(state.value.clone());
+            }
+        }
+        for root in &mut self.roots {
+            root.schedule.queue.clear();
+        }
+        hide
     }
-    Ok(invoke_callback)
 }
 
-fn show(dialog: &bindings::ContentDialog) -> Result<(), RuntimeError> {
-    match dialog.ShowAsync() {
+pub(super) fn content_dialog_result(value: native::ContentDialogResult) -> ContentDialogResult {
+    match value {
+        native::ContentDialogResult::Primary => ContentDialogResult::Primary,
+        native::ContentDialogResult::Secondary => ContentDialogResult::Secondary,
+        _ => ContentDialogResult::None,
+    }
+}
+
+fn show_content_dialog(value: &native::ContentDialog) -> Result<(), WinUiError> {
+    match value.ShowAsync() {
         Ok(operation) => {
             drop(operation);
             Ok(())
         }
-        // WinUI may return S_OK without an async handle. The Closed event owns completion, so
-        // the runtime does not depend on that handle.
         Err(error) if error.code().is_ok() => Ok(()),
-        Err(error) => Err(native_error(error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl WinUiAdapter {
+    pub(super) fn set_content_dialog(
+        &mut self,
+        owner: ObjectId,
+        dialog: Option<ObjectId>,
+    ) -> Result<(), WinUiError> {
+        if self.content_dialog_owners.contains_key(&owner) {
+            return Err(WinUiError::StillOwned(owner));
+        }
+        if let Some(dialog) = dialog {
+            if owner == dialog || self.kind(dialog)? != ObjectType::ContentDialog {
+                return Err(WinUiError::InvalidObject(dialog));
+            }
+            if self.owners.contains_key(&dialog)
+                || self
+                    .content_dialog_owners
+                    .get(&dialog)
+                    .is_some_and(|current| *current != owner)
+            {
+                return Err(WinUiError::StillOwned(dialog));
+            }
+            let owner_element = self.ui_element(owner)?;
+            let framework = owner_element.cast::<native::IFrameworkElement>()?;
+            let value = self
+                .event_queue
+                .content_dialogs
+                .borrow()
+                .dialogs
+                .get(&dialog)
+                .ok_or(WinUiError::MissingObject(dialog))?
+                .value
+                .clone();
+            let dialog_element = value.cast::<native::IFrameworkElement>()?;
+            let themed_dialog = dialog_element.clone();
+            let theme_changed =
+                framework.ActualThemeChanged(local::handler::<native::FrameworkElement, _, _>(
+                    move |sender, _| {
+                        let Some(sender) = sender.as_ref() else {
+                            return;
+                        };
+                        themed_dialog
+                            .SetRequestedTheme(sender.ActualTheme().unwrap())
+                            .unwrap();
+                    },
+                ))?;
+            dialog_element.SetRequestedTheme(framework.ActualTheme()?)?;
+            {
+                let mut scheduler = self.event_queue.content_dialogs.borrow_mut();
+                let state = scheduler
+                    .dialogs
+                    .get_mut(&dialog)
+                    .ok_or(WinUiError::MissingObject(dialog))?;
+                state.owner = Some(owner);
+                state.theme_changed = Some(theme_changed);
+            }
+            match owner_element.XamlRoot() {
+                Ok(root) => {
+                    let mut scheduler = self.event_queue.content_dialogs.borrow_mut();
+                    scheduler.set_root(dialog, root)?;
+                    scheduler.start_next_for_dialog(dialog)?;
+                }
+                Err(error) if error.code().is_ok() => {
+                    let event_queue = Rc::clone(&self.event_queue);
+                    let loaded_element = owner_element;
+                    let loaded = framework.Loaded(local::handler(move |_, _| {
+                        let root = loaded_element.XamlRoot().unwrap();
+                        let mut scheduler = event_queue.content_dialogs.borrow_mut();
+                        scheduler.set_root(dialog, root).unwrap();
+                        scheduler.start_next_for_dialog(dialog).unwrap();
+                    }))?;
+                    self.event_queue
+                        .content_dialogs
+                        .borrow_mut()
+                        .dialogs
+                        .get_mut(&dialog)
+                        .unwrap()
+                        .loaded = Some(loaded);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if dialog.is_none()
+            && let Some(previous) = self.content_dialogs.get(&owner)
+            && self
+                .event_queue
+                .content_dialogs
+                .borrow()
+                .dialogs
+                .get(previous)
+                .is_some_and(|state| state.desired_open)
+        {
+            return Err(WinUiError::StillOwned(*previous));
+        }
+        if let Some(previous) = self.content_dialogs.remove(&owner) {
+            self.content_dialog_owners.remove(&previous);
+            let mut scheduler = self.event_queue.content_dialogs.borrow_mut();
+            if let Some(state) = scheduler.dialogs.get_mut(&previous) {
+                state.owner = None;
+                state.loaded = None;
+                state.theme_changed = None;
+                if state.pending_generation.is_none() {
+                    state.root = None;
+                }
+            }
+        }
+        if let Some(dialog) = dialog {
+            self.content_dialogs.insert(owner, dialog);
+            self.content_dialog_owners.insert(dialog, owner);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_content_dialog_open(
+        &mut self,
+        dialog: ObjectId,
+        open: bool,
+    ) -> Result<(), WinUiError> {
+        if !self.content_dialog_owners.contains_key(&dialog) {
+            return Err(WinUiError::InvalidObject(dialog));
+        }
+        let hide = self
+            .event_queue
+            .content_dialogs
+            .borrow_mut()
+            .set_open(dialog, open)?;
+        if let Some(value) = hide {
+            value.Hide()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn content_dialog_closed(
+        event_queue: &Rc<NativeEventQueue>,
+        dialog: ObjectId,
+    ) -> Result<bool, WinUiError> {
+        let generation = event_queue
+            .content_dialogs
+            .borrow()
+            .dialogs
+            .get(&dialog)
+            .and_then(|state| state.pending_generation);
+        let Some(generation) = generation else {
+            return Ok(false);
+        };
+        let (dispatch, root) = event_queue
+            .content_dialogs
+            .borrow_mut()
+            .closed(dialog, generation)?;
+        let queue = native::DispatcherQueue::GetForCurrentThread()?;
+        let deferred_queue = Rc::clone(event_queue);
+        let handler = native::DispatcherQueueHandler::new(local::task(move || {
+            let mut scheduler = deferred_queue.content_dialogs.borrow_mut();
+            scheduler.cleanup_retired();
+            if let Some(root) = &root {
+                scheduler.start_next(root).unwrap();
+            }
+        }));
+        // A dispatcher that is shutting down rejects the continuation; no dialog will show again.
+        queue.TryEnqueueWithPriority(native::DispatcherQueuePriority::Normal, &handler)?;
+        Ok(dispatch)
     }
 }

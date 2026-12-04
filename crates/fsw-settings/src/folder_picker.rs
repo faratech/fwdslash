@@ -93,11 +93,13 @@ type Hwnd = *mut core::ffi::c_void;
 pub(crate) fn current_process_window() -> isize {
     #[cfg(windows)]
     unsafe {
+        use std::sync::atomic::{AtomicIsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
         };
 
+        static CACHED_HWND: AtomicIsize = AtomicIsize::new(0);
         struct Match {
             process_id: u32,
             title: Vec<u16>,
@@ -114,25 +116,37 @@ pub(crate) fn current_process_window() -> isize {
                 if owner != state.process_id {
                     return 1;
                 }
+                let expected_len = state.title.len().saturating_sub(1);
                 let length = GetWindowTextLengthW(window);
                 let Ok(length) = usize::try_from(length) else {
                     return 1;
                 };
-                let Some(capacity) = length
-                    .checked_add(1)
-                    .and_then(|value| i32::try_from(value).ok())
-                else {
+                if length != expected_len {
+                    return 1;
+                }
+                let mut text = [0u16; 64];
+                if length >= text.len() {
+                    return 1;
+                }
+                let Ok(capacity) = i32::try_from(text.len()) else {
                     return 1;
                 };
-                let mut text = vec![0u16; length + 1];
-                GetWindowTextW(window, text.as_mut_ptr(), capacity);
+                let copied = GetWindowTextW(window, text.as_mut_ptr(), capacity);
+                let Ok(copied) = usize::try_from(copied) else {
+                    return 1;
+                };
                 // `title` is NUL-terminated; compare the text without it.
-                if text.get(..length) == state.title.get(..state.title.len() - 1) {
+                if text.get(..copied) == state.title.get(..expected_len) {
                     state.found = window as isize;
                     return 0;
                 }
                 1
             }
+        }
+
+        let cached = CACHED_HWND.load(Ordering::Acquire);
+        if cached != 0 && IsWindow(cached as windows_sys::Win32::Foundation::HWND) != 0 {
+            return cached;
         }
 
         let mut state = Match {
@@ -141,6 +155,9 @@ pub(crate) fn current_process_window() -> isize {
             found: 0,
         };
         EnumWindows(Some(on_window), (&raw mut state) as isize);
+        if state.found != 0 {
+            CACHED_HWND.store(state.found, Ordering::Release);
+        }
         state.found
     }
     #[cfg(not(windows))]
@@ -186,7 +203,12 @@ unsafe fn run_dialog(dialog: *mut core::ffi::c_void, parent: Hwnd) -> Option<Str
     use windows_sys::Win32::System::Com::CoTaskMemFree;
 
     let vtbl = unsafe { (*dialog.cast::<*mut IFileDialogVtbl>()).as_ref() }?;
-    if unsafe { (vtbl.SetOptions)(dialog, FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM) } != S_OK {
+    let mut options = 0u32;
+    if unsafe { (vtbl.GetOptions)(dialog, &raw mut options) } != S_OK {
+        return None;
+    }
+    if unsafe { (vtbl.SetOptions)(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM) } != S_OK
+    {
         return None;
     }
     let title = crate::to_wide("Choose the folder that / opens");

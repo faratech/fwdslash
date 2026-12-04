@@ -361,6 +361,7 @@ fn prepare_registration(
 
     let script = script_path(&task.name)?;
     let xml = script.with_extension("xml");
+    let schtasks = fsw_core::SystemBinary::Schtasks.path()?;
     if let Some(parent) = script.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -388,11 +389,13 @@ fn prepare_registration(
     for unit in definition.encode_utf16() {
         utf16.extend_from_slice(&unit.to_le_bytes());
     }
-    std::fs::write(&xml, utf16).ok()?;
+    if std::fs::write(&xml, utf16).is_err() {
+        let _ = std::fs::remove_file(&script);
+        return None;
+    }
     let args = task_xml_args(&task.name, &xml.display().to_string());
 
-    let schtasks = fsw_core::SystemBinary::Schtasks.path()?;
-    Some(submit_registration(
+    let registration = submit_registration(
         Command::new(schtasks)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
@@ -400,7 +403,12 @@ fn prepare_registration(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()),
         update_lease,
-    ))
+    );
+    if registration == TaskRegistration::NotRegistered {
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&xml);
+    }
+    Some(registration)
 }
 
 fn submit_registration(

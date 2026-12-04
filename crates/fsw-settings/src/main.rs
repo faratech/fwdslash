@@ -14,7 +14,7 @@ use fsw_core::update::UpdateOutcome;
 use fsw_core::{
     BrokerState, CMD_ADAPTER_KEY, ExecutionPolicy, FSW_BROKER_WINDOW_CLASS, FSW_VERSION,
     FilterServiceState, POWERSHELL_ADAPTER_ROOT, STORE_PRODUCT_ID, Snapshot, adapter_installed,
-    adapter_outdated, adapter_version, broker_state, broker_window_exists, ensure_broker_running,
+    adapter_version, broker_state, broker_window_exists, ensure_broker_running,
     executable_available, executable_directory, filter_port_available, filter_service_state,
     has_package_identity, is_store_flavor, package_architecture, package_version,
     probe_windows_powershell, restricted_policy_message, sync_settings_to_real_hive, update,
@@ -307,14 +307,20 @@ impl State {
             (Integration::PowerShell7, powershell7_key.as_str()),
         ]
         .into_iter()
-        .map(|(integration, key)| AdapterStatus {
-            integration,
-            installed: adapter_installed(key),
-            version: adapter_version(key),
+        .map(|(integration, key)| {
+            let installed = adapter_installed(key);
+            let version = installed.then(|| adapter_version(key)).flatten();
             // The adapter payload version is the crate version.
-            outdated: adapter_outdated(key, FSW_VERSION),
+            let outdated = installed && version.as_deref() != Some(FSW_VERSION);
+            AdapterStatus {
+                integration,
+                installed,
+                version,
+                outdated,
+            }
         })
         .collect();
+        let broker = broker_state(250);
         Self {
             disabled: settings.disabled,
             packaged: has_package_identity(),
@@ -334,8 +340,8 @@ impl State {
             // 250 ms so a wedged broker cannot stall a refresh (this runs off
             // the UI thread, but the window still waits on the result to
             // repaint).
-            broker: broker_state(250),
-            broker_window: broker_window_exists(),
+            broker,
+            broker_window: broker != BrokerState::Unavailable || broker_window_exists(),
             driver: DriverStatus::read(),
             update_bundle_ready: update::pending_bundle_path().is_some(),
         }
@@ -767,6 +773,9 @@ impl SettingsModel {
         terminal: bool,
         arguments: Vec<String>,
     ) {
+        if self.pending.is_some() {
+            return;
+        }
         let windows_powershell_enable = Self::is_windows_powershell_enable(&arguments);
         self.pending = Some(action);
         context.spawn_background(move |_| {
@@ -843,6 +852,7 @@ impl SettingsModel {
             },
             message,
         ));
+        self.notice_is_update = false;
     }
 
     /// Re-reads state off the UI thread; the result arrives as
@@ -974,8 +984,17 @@ impl SettingsModel {
         self.notice_is_update = false;
         // The upgrade queue has drained; now sweep any remaining hygiene
         // problems (orphaned/duplicate blocks the version bump did not touch).
-        self.start_repair_sweep(context);
-        Self::refresh(context);
+        // `start_repair_sweep` refreshes state when it runs; refresh explicitly
+        // only when it was already started earlier.
+        if self.repair_started {
+            if self.sweep_held {
+                sweep_lock::release();
+                self.sweep_held = false;
+            }
+            Self::refresh(context);
+        } else {
+            self.start_repair_sweep(context);
+        }
     }
 
     /// Starts the one-shot detect-and-repair sweep (#37): `fwdslash
@@ -1031,7 +1050,10 @@ impl Component for SettingsModel {
         if update::update_check_allowed(has_package_identity(), update::read_auto_update_enabled())
         {
             context.spawn_background(|_| {
-                let (code, stdout, _) = run_controller_code(["update", "check", "--json"]);
+                let (code, stdout, _) = run_controller_code_bounded(
+                    ["update", "check", "--json"],
+                    UPDATE_CHECK_TIMEOUT,
+                );
                 Msg::UpdateCheckFinished {
                     outcome: check_outcome(code, &stdout),
                     explicit: false,
@@ -1172,6 +1194,9 @@ impl Component for SettingsModel {
                 self.root_draft.edit(text, self.state.root.as_deref());
             }
             Msg::BrowseRoot => {
+                if self.pending.is_some() {
+                    return;
+                }
                 // Modal picker on the UI thread; it pumps its own messages.
                 let Some(path) = folder_picker::pick_folder() else {
                     return; // cancelled
@@ -1205,6 +1230,7 @@ impl Component for SettingsModel {
                         "Could not set the folder root",
                         "Use an absolute path like C:\\code or \\\\wsl.localhost\\Ubuntu\\home\\me.",
                     ));
+                    self.notice_is_update = false;
                     return;
                 }
                 let candidate = candidate.to_string();
@@ -1512,8 +1538,13 @@ impl Component for SettingsModel {
             Msg::DismissNotice => {
                 if self.notice_is_update {
                     // An update notice is persisted until a newer check
-                    // replaces it; dismissal clears that too.
-                    let _ = update::dismiss_update();
+                    // replaces it; dismissal clears that too. Off the UI
+                    // thread so packaged `reg.exe` deletes cannot stall input.
+                    let _ = std::thread::Builder::new()
+                        .name("fsw-dismiss-update".to_owned())
+                        .spawn(|| {
+                            let _ = update::dismiss_update();
+                        });
                     self.notice_is_update = false;
                 }
                 self.notice = None;
@@ -1586,7 +1617,7 @@ impl Component for SettingsModel {
         context.window_title("Forward Slash Windows");
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                .backdrop(SystemBackdrop::Mica)
                 .icon_resource(IDI_FSW_APP)
                 .theme(match self.color_scheme {
                     ColorScheme::Dark => WindowTheme::Dark,
@@ -1609,8 +1640,7 @@ impl Component for SettingsModel {
             // On the TitleBar, not the NavigationView.
             .is_pane_toggle_button_visible(false)
             .grid_row(0)
-            .slot(
-                TitleBarSlot::LeftHeader,
+            .left_header(
                 ImageIcon::new()
                     .source_data(EncodedImage::from_static(include_bytes!(
                         "../../../assets/fwdslash-titlebar.png"
@@ -1634,44 +1664,32 @@ impl Component for SettingsModel {
             .open_pane_length(320.0)
             .grid_row(1)
             .on_is_pane_open_changed(context.callback(Msg::PaneOpenChanged))
-            .on_selected_tag_changed(context.callback(Msg::Navigate))
-            .slots([
-                SlotView::collection(
-                    NavigationViewSlot::MenuItems,
-                    [
-                        self.nav_item(Section::General, "General", Symbol::Home),
-                        self.nav_item(Section::Windows, "Windows", Symbol::Folder),
-                        self.nav_item(Section::Terminals, "Terminals", Symbol::AllApps),
-                        self.nav_item(Section::About, "About", Symbol::Help),
-                    ],
-                ),
-                SlotView::new(NavigationViewSlot::Content, self.surface(context)),
-            ]);
+            .on_selected_tag_changed(context.callback(|tag: Option<std::rc::Rc<str>>| {
+                Msg::Navigate(tag.map(|value| value.to_string()))
+            }))
+            .menu_items([
+                self.nav_item(Section::General, "General", Symbol::Home),
+                self.nav_item(Section::Windows, "Windows", Symbol::Folder),
+                self.nav_item(Section::Terminals, "Terminals", Symbol::AllApps),
+                self.nav_item(Section::About, "About", Symbol::Help),
+            ])
+            .content(self.surface(context));
 
         Grid::new()
             .rows([GridLength::Auto, GridLength::Star(1.0)])
             .children((title_bar, navigation))
+            .into()
     }
 }
 
 impl SettingsModel {
-    fn nav_item(&self, section: Section, label: &'static str, symbol: Symbol) -> KeyedView {
-        KeyedView::new(
-            section.tag(),
-            NavigationViewItem::new()
-                .tag(section.tag())
-                .is_selected(section == self.section)
-                .slots([
-                    SlotView::new(
-                        NavigationViewItemSlot::Content,
-                        TextBlock::new().text(label),
-                    ),
-                    SlotView::new(
-                        NavigationViewItemSlot::Icon,
-                        SymbolIcon::new().symbol(symbol),
-                    ),
-                ]),
-        )
+    fn nav_item(&self, section: Section, label: &'static str, symbol: Symbol) -> View {
+        NavigationViewItem::new()
+            .tag(section.tag())
+            .is_selected(section == self.section)
+            .content(TextBlock::new().text(label))
+            .icon(symbol)
+            .into()
     }
 
     /// The content surface: an `InfoBar` in a fixed row above a scrolling page, so a
@@ -1703,18 +1721,21 @@ impl SettingsModel {
             Section::About => self.view_about(context),
         };
 
-        Border::new().padding(Thickness::uniform(24.0)).content(
-            Grid::new()
-                .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
-                .children((
-                    notice,
-                    self.banners(context),
-                    ScrollViewer::new()
-                        .grid_row(2)
-                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                        .content(page),
-                )),
-        )
+        Border::new()
+            .padding(Thickness::uniform(24.0))
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
+                    .children((
+                        notice,
+                        self.banners(context),
+                        ScrollViewer::new()
+                            .grid_row(2)
+                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                            .content(page),
+                    )),
+            )
+            .into()
     }
 
     /// The second fixed row: standing notices and actions that are derived from
@@ -1731,7 +1752,7 @@ impl SettingsModel {
         // is progress the user did not ask for and cannot act on, which is the
         // only thing that earns a standing row on every page.
         let Some(upgrade) = &self.upgrade else {
-            return View::empty();
+            return empty_view();
         };
         StackPanel::new()
             .spacing(8.0)
@@ -1746,6 +1767,7 @@ impl SettingsModel {
                 .severity(InfoBarSeverity::Informational)
                 .is_open(true)
                 .is_closable(false),))
+            .into()
     }
 
     #[allow(clippy::too_many_lines)] // This page is deliberately one visual section.
@@ -1755,128 +1777,140 @@ impl SettingsModel {
         // TextBox has no submit-on-enter, so an explicit Apply button commits
         // the draft; validation failure keeps the previous root.
         let folder_picker: View = if !state.is_folder_mode() && !self.folder_selected {
-            View::empty()
+            empty_view()
         } else {
-            StackPanel::new().spacing(8.0).children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .children((
-                        TextBox::new()
-                            .min_width(240.0)
-                            .placeholder_text(r"C:\code or \\wsl.localhost\Ubuntu\home")
-                            .text(self.root_draft.text.clone())
-                            .is_enabled(self.controls_enabled())
-                            .on_text_changed(context.callback(Msg::RootTextChanged)),
-                        Button::new()
-                            .is_enabled(self.controls_enabled())
-                            .on_click(context.message(Msg::BrowseRoot))
-                            .content("Browse\u{2026}"),
-                        Button::new()
-                            .is_enabled(self.controls_enabled())
-                            .on_click(context.message(Msg::ApplyRoot))
-                            .content("Apply folder"),
-                    )),
-                body("Typing / opens this folder; /name goes inside it.")
-                    .foreground(ThemeBrush::TextSecondary),
-            ))
+            StackPanel::new()
+                .spacing(8.0)
+                .children((
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .children((
+                            TextBox::new()
+                                .min_width(240.0)
+                                .placeholder_text(r"C:\code or \\wsl.localhost\Ubuntu\home")
+                                .text(self.root_draft.text.clone())
+                                .is_enabled(self.controls_enabled())
+                                .on_text_changed(context.callback(|text: std::rc::Rc<str>| {
+                                    Msg::RootTextChanged(text.to_string())
+                                })),
+                            Button::new()
+                                .is_enabled(self.controls_enabled())
+                                .on_click(context.message(Msg::BrowseRoot))
+                                .content("Browse\u{2026}"),
+                            Button::new()
+                                .is_enabled(self.controls_enabled())
+                                .on_click(context.message(Msg::ApplyRoot))
+                                .content("Apply folder"),
+                        )),
+                    body("Typing / opens this folder; /name goes inside it.")
+                        .foreground(ThemeBrush::TextSecondary),
+                ))
+                .into()
         };
 
         let picker: View = if state.is_list_mode() || state.is_folder_mode() || self.folder_selected
         {
-            View::empty()
+            empty_view()
         } else {
-            StackPanel::new().spacing(8.0).children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .children((
-                        body("Distribution:").vertical_alignment(VerticalAlignment::Center),
-                        ComboBox::new()
-                            .min_width(240.0)
-                            .automation_name("Default distribution for bare slash")
-                            .items_source(state.distribution_options())
-                            .selected_index(Some(state.distribution_index()))
-                            .is_enabled(self.controls_enabled())
-                            .on_selection_changed(context.callback(Msg::SelectDistribution)),
-                    )),
-                body(state.bare_target_caption()).foreground(ThemeBrush::TextSecondary),
-            ))
+            StackPanel::new()
+                .spacing(8.0)
+                .children((
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .children((
+                            body("Distribution:").vertical_alignment(VerticalAlignment::Center),
+                            ComboBox::new()
+                                .min_width(240.0)
+                                .automation_name("Default distribution for bare slash")
+                                .items_source(state.distribution_options())
+                                .selected_index(Some(state.distribution_index()))
+                                .is_enabled(self.controls_enabled())
+                                .on_selection_changed(context.callback(Msg::SelectDistribution)),
+                        )),
+                    body(state.bare_target_caption()).foreground(ThemeBrush::TextSecondary),
+                ))
+                .into()
         };
 
-        page_stack(16.0).children((
-            page_header(
-                "Forward Slash Windows",
-                "Use Linux-style WSL paths in the Windows places you choose.",
-            ),
-            toggle_card(
-                "Forward-slash resolution",
-                "Disable temporarily without removing selected integrations.",
-                ToggleSwitch::new()
-                    .is_on(!state.disabled)
-                    .is_enabled(self.controls_enabled())
-                    .automation_name("Enable forward-slash resolution")
-                    .on_toggled(context.callback(Msg::ToggleGlobal))
-                    .grid_column(1)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .slots([
-                        SlotView::new(
-                            ToggleSwitchSlot::OnContent,
-                            TextBlock::new().text("Enabled"),
-                        ),
-                        SlotView::new(
-                            ToggleSwitchSlot::OffContent,
-                            TextBlock::new().text("Disabled"),
-                        ),
-                    ]),
-            ),
-            card(
-                StackPanel::new().spacing(8.0).children((
-                    strong("Bare slash ( / ) behavior"),
-                    body("Choose what typing only / means on enabled surfaces.")
-                        .foreground(ThemeBrush::TextSecondary),
-                    RadioButton::new()
-                        .group_name("BareSlashMode")
-                        .automation_name("Show all distributions")
+        page_stack(16.0)
+            .children((
+                page_header(
+                    "Forward Slash Windows",
+                    "Use Linux-style WSL paths in the Windows places you choose.",
+                ),
+                toggle_card(
+                    "Forward-slash resolution",
+                    "Disable temporarily without removing selected integrations.",
+                    ToggleSwitch::new()
+                        .is_on(!state.disabled)
                         .is_enabled(self.controls_enabled())
-                        .is_checked(
-                            state.is_list_mode() && state.root.is_none() && !self.folder_selected,
-                        )
-                        .on_checked(context.callback(Msg::BareSlashListChecked))
-                        .content("Show all distributions"),
-                    RadioButton::new()
-                        .group_name("BareSlashMode")
-                        .automation_name("Open my default distribution")
-                        .is_enabled(self.controls_enabled())
-                        .is_checked(
-                            !state.is_list_mode() && state.root.is_none() && !self.folder_selected,
-                        )
-                        .on_checked(context.callback(Msg::BareSlashDefaultChecked))
-                        .content("Open my default distribution"),
-                    RadioButton::new()
-                        .group_name("BareSlashMode")
-                        .automation_name("Open a folder I choose")
-                        .is_enabled(self.controls_enabled())
-                        .is_checked(state.is_folder_mode() || self.folder_selected)
-                        .on_checked(context.callback(Msg::FolderRadioChecked))
-                        .content("Open a folder I choose"),
-                    picker,
-                    folder_picker,
-                )),
-            ),
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(12.0)
-                .children((
-                    Button::new()
-                        .on_click(context.message(Msg::OpenWslRoot))
-                        .content("Open WSL root"),
-                    Button::new()
-                        .on_click(context.message(Msg::RefreshStatus))
-                        .content("Refresh status"),
-                )),
-            body(state.status_text()).foreground(ThemeBrush::TextSecondary),
-        ))
+                        .automation_name("Enable forward-slash resolution")
+                        .on_toggled(context.callback(Msg::ToggleGlobal))
+                        .grid_column(1)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .on_content(TextBlock::new().text("Enabled"))
+                        .off_content(TextBlock::new().text("Disabled")),
+                ),
+                card(
+                    StackPanel::new().spacing(8.0).children((
+                        strong("Bare slash ( / ) behavior"),
+                        body("Choose what typing only / means on enabled surfaces.")
+                            .foreground(ThemeBrush::TextSecondary),
+                        RadioButton::new()
+                            .group_name("BareSlashMode")
+                            .automation_name("Show all distributions")
+                            .is_enabled(self.controls_enabled())
+                            .is_checked(
+                                state.is_list_mode()
+                                    && state.root.is_none()
+                                    && !self.folder_selected,
+                            )
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                Msg::BareSlashListChecked(checked == Some(true))
+                            }))
+                            .content("Show all distributions"),
+                        RadioButton::new()
+                            .group_name("BareSlashMode")
+                            .automation_name("Open my default distribution")
+                            .is_enabled(self.controls_enabled())
+                            .is_checked(
+                                !state.is_list_mode()
+                                    && state.root.is_none()
+                                    && !self.folder_selected,
+                            )
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                Msg::BareSlashDefaultChecked(checked == Some(true))
+                            }))
+                            .content("Open my default distribution"),
+                        RadioButton::new()
+                            .group_name("BareSlashMode")
+                            .automation_name("Open a folder I choose")
+                            .is_enabled(self.controls_enabled())
+                            .is_checked(state.is_folder_mode() || self.folder_selected)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                Msg::FolderRadioChecked(checked == Some(true))
+                            }))
+                            .content("Open a folder I choose"),
+                        picker,
+                        folder_picker,
+                    )),
+                ),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(12.0)
+                    .children((
+                        Button::new()
+                            .on_click(context.message(Msg::OpenWslRoot))
+                            .content("Open WSL root"),
+                        Button::new()
+                            .on_click(context.message(Msg::RefreshStatus))
+                            .content("Refresh status"),
+                    )),
+                body(state.status_text()).foreground(ThemeBrush::TextSecondary),
+            ))
+            .into()
     }
 
     fn view_windows(&self, context: &mut ViewContext<Self>) -> View {
@@ -1888,91 +1922,98 @@ impl SettingsModel {
                 .foreground(ThemeBrush::TextSecondary)
                 .into()
         } else {
-            View::empty()
+            empty_view()
         };
 
-        page_stack(16.0).children((
-            page_header(
-                "Windows surfaces",
-                "Native navigation through the address bar and shell entry points.",
-            ),
-            toggle_card(
-                "Explorer, Run, and Search",
-                "Installs the per-user broker and startup entry. Turning this off stops the \
+        page_stack(16.0)
+            .children((
+                page_header(
+                    "Windows surfaces",
+                    "Native navigation through the address bar and shell entry points.",
+                ),
+                toggle_card(
+                    "Explorer, Run, and Search",
+                    "Installs the per-user broker and startup entry. Turning this off stops the \
                      broker and removes its startup registration.",
-                integration_toggle(Integration::Windows, self, context)
-                    .is_enabled(!state.packaged && self.controls_enabled())
-                    .automation_name("Install Windows surface integration"),
-            ),
-            body("Invalid slash paths are blocked instead of being sent to Edge or web search.")
+                    integration_toggle(Integration::Windows, self, context)
+                        .is_enabled(!state.packaged && self.controls_enabled())
+                        .automation_name("Install Windows surface integration"),
+                ),
+                body(
+                    "Invalid slash paths are blocked instead of being sent to Edge or web search.",
+                )
                 .foreground(ThemeBrush::TextSecondary),
-            managed,
-        ))
+                managed,
+            ))
+            .into()
     }
 
     fn view_terminals(&self, context: &mut ViewContext<Self>) -> View {
         let state = &self.state;
-        page_stack(12.0).children((
-            page_header(
-                "Terminal integrations",
-                "Each shell is independent and can be removed without changing the others.",
-            ),
-            toggle_card_detail(
-                "Command Prompt",
-                "Adds reversible dir and ls DOSKEY adapters for new cmd.exe sessions.",
-                state.adapter_detail(Integration::Cmd),
-                integration_toggle(Integration::Cmd, self, context)
-                    .automation_name("Install Command Prompt integration"),
-            ),
-            toggle_card_detail(
-                "Windows PowerShell 5.1",
-                "Adds a guarded profile import and preserves normal Get-ChildItem behavior.",
-                state.adapter_detail(Integration::WindowsPowerShell),
-                integration_toggle(Integration::WindowsPowerShell, self, context)
-                    .automation_name("Install Windows PowerShell integration"),
-            ),
-            toggle_card_detail(
-                "PowerShell 7",
-                if state.powershell7_available {
-                    "Adds the same reversible adapter to the PowerShell 7 profile."
-                } else {
-                    "PowerShell 7 is not installed on this computer."
-                },
-                state.adapter_detail(Integration::PowerShell7),
-                integration_toggle(Integration::PowerShell7, self, context)
-                    .is_enabled(
-                        (state.powershell7_available || Integration::PowerShell7.installed(state))
-                            && self.controls_enabled(),
-                    )
-                    .automation_name("Install PowerShell 7 integration"),
-            ),
-            body(
-                "Profile and AutoRun changes apply to newly opened terminal sessions. \
+        page_stack(12.0)
+            .children((
+                page_header(
+                    "Terminal integrations",
+                    "Each shell is independent and can be removed without changing the others.",
+                ),
+                toggle_card_detail(
+                    "Command Prompt",
+                    "Adds reversible dir and ls DOSKEY adapters for new cmd.exe sessions.",
+                    state.adapter_detail(Integration::Cmd),
+                    integration_toggle(Integration::Cmd, self, context)
+                        .automation_name("Install Command Prompt integration"),
+                ),
+                toggle_card_detail(
+                    "Windows PowerShell 5.1",
+                    "Adds a guarded profile import and preserves normal Get-ChildItem behavior.",
+                    state.adapter_detail(Integration::WindowsPowerShell),
+                    integration_toggle(Integration::WindowsPowerShell, self, context)
+                        .automation_name("Install Windows PowerShell integration"),
+                ),
+                toggle_card_detail(
+                    "PowerShell 7",
+                    if state.powershell7_available {
+                        "Adds the same reversible adapter to the PowerShell 7 profile."
+                    } else {
+                        "PowerShell 7 is not installed on this computer."
+                    },
+                    state.adapter_detail(Integration::PowerShell7),
+                    integration_toggle(Integration::PowerShell7, self, context)
+                        .is_enabled(
+                            (state.powershell7_available
+                                || Integration::PowerShell7.installed(state))
+                                && self.controls_enabled(),
+                        )
+                        .automation_name("Install PowerShell 7 integration"),
+                ),
+                body(
+                    "Profile and AutoRun changes apply to newly opened terminal sessions. \
                      Existing sessions retain what they already loaded.",
-            )
-            .foreground(ThemeBrush::TextSecondary)
-            .margin(Thickness::new(0.0, 4.0, 0.0, 0.0)),
-            // The button the broker's "could not be updated automatically"
-            // balloon points at (#56). Before this the balloon said "Open
-            // Settings to retry" and there was nothing to press: the retry
-            // happened by accident, in the launch sweep.
-            card(
-                StackPanel::new().spacing(8.0).children((
-                    strong("Repair integrations"),
-                    body(
-                        "Re-applies each installed adapter and cleans up an orphaned or \
+                )
+                .foreground(ThemeBrush::TextSecondary)
+                .margin(Thickness::new(0.0, 4.0, 0.0, 0.0)),
+                // The button the broker's "could not be updated automatically"
+                // balloon points at (#56). Before this the balloon said "Open
+                // Settings to retry" and there was nothing to press: the retry
+                // happened by accident, in the launch sweep.
+                card(
+                    StackPanel::new().spacing(8.0).children((
+                        strong("Repair integrations"),
+                        body(
+                            "Re-applies each installed adapter and cleans up an orphaned or \
                          duplicated block left by an interrupted update.",
-                    )
-                    .foreground(ThemeBrush::TextSecondary),
-                    Button::new()
-                        .is_enabled(self.controls_enabled())
-                        .horizontal_alignment(HorizontalAlignment::Left)
-                        .automation_name("Repair integrations")
-                        .on_click(context.message(Msg::RepairIntegrations))
-                        .content("Repair integrations"),
-                )),
-            ),
-        ))
+                        )
+                        .foreground(ThemeBrush::TextSecondary),
+                        Button::new()
+                            .is_enabled(self.controls_enabled())
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .automation_name("Repair integrations")
+                            .on_click(context.message(Msg::RepairIntegrations))
+                            .content("Repair integrations"),
+                    )),
+                ),
+            ))
+            .into()
     }
 
     /// The running package version (the MSIX identity when packaged, the crate
@@ -2002,7 +2043,7 @@ impl SettingsModel {
         if !state.packaged {
             // Nothing here applies to an unpackaged build: there is no package
             // to replace, and a dev build must not offer to replace itself.
-            return View::empty();
+            return empty_view();
         }
         let install_label = install_banner_label(
             state.packaged,
@@ -2014,20 +2055,21 @@ impl SettingsModel {
         // be a lie, even though it is now harmless: the queue reconciler adopts
         // a live item rather than double-installing (issue #145).
         let install_button: View = match install_label {
-            Some(_) if state.install_in_flight => View::empty(),
+            Some(_) if state.install_in_flight => empty_view(),
             Some(label) => Button::new()
                 .is_enabled(self.controls_enabled())
                 .automation_name("Install the update")
                 .on_click(context.message(Msg::InstallUpdate))
-                .content(label),
-            None => View::empty(),
+                .content(label)
+                .into(),
+            None => empty_view(),
         };
         let in_flight: View = if state.install_in_flight {
             body(in_flight_line(state.store_flavor))
                 .foreground(ThemeBrush::TextSecondary)
                 .into()
         } else {
-            View::empty()
+            empty_view()
         };
         // The Store hand-off link, when the last install said the user has to
         // finish it there. Reachable only through `install_notice`.
@@ -2040,8 +2082,9 @@ impl SettingsModel {
                 .is_enabled(self.controls_enabled())
                 .on_click(context.message(Msg::OpenStorePage))
                 .content(NoticeAction::OpenStore.label())
+                .into()
         } else {
-            View::empty()
+            empty_view()
         };
         let progress: View = match pending_caption(self.pending) {
             Some(caption) => StackPanel::new()
@@ -2056,8 +2099,9 @@ impl SettingsModel {
                     body(caption)
                         .vertical_alignment(VerticalAlignment::Center)
                         .foreground(ThemeBrush::TextSecondary),
-                )),
-            None => View::empty(),
+                ))
+                .into(),
+            None => empty_view(),
         };
         card(
             StackPanel::new().spacing(12.0).children((
@@ -2117,7 +2161,7 @@ impl SettingsModel {
                 body(state.last_check_line()).foreground(ThemeBrush::TextSecondary),
                 match state.update_available_line() {
                     Some(line) => body(line).foreground(ThemeBrush::TextSecondary).into(),
-                    None => View::empty(),
+                    None => empty_view(),
                 },
             )),
         )
@@ -2128,56 +2172,58 @@ impl SettingsModel {
     #[allow(clippy::expect_used)]
     fn view_about(&self, context: &mut ViewContext<Self>) -> View {
         let subtitle = format!("Forward Slash Windows {}", Self::package_label());
-        page_stack(16.0).children((
-            // page_header demands &'static str; the subtitle is dynamic.
-            StackPanel::new().spacing(4.0).children((
-                TextBlock::new()
-                    .text("About")
-                    .font_size(28.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .text_wrapping(TextWrapping::Wrap),
-                body(&subtitle).foreground(ThemeBrush::TextSecondary),
-            )),
-            self.components_card(),
-            self.updates_card(context),
-            body(
-                "Maps /Distro/path to \\\\wsl.localhost\\Distro\\path, and / to either the \
+        page_stack(16.0)
+            .children((
+                // page_header demands &'static str; the subtitle is dynamic.
+                StackPanel::new().spacing(4.0).children((
+                    TextBlock::new()
+                        .text("About")
+                        .font_size(28.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_wrapping(TextWrapping::Wrap),
+                    body(&subtitle).foreground(ThemeBrush::TextSecondary),
+                )),
+                self.components_card(),
+                self.updates_card(context),
+                body(
+                    "Maps /Distro/path to \\\\wsl.localhost\\Distro\\path, and / to either the \
                      WSL distribution list or your default distribution, on supported Windows \
                      surfaces.",
-            ),
-            Border::new()
-                .padding(Thickness::new(18.0, 16.0, 18.0, 16.0))
-                .corner_radius(CornerRadius::uniform(8.0))
-                .border_thickness(Thickness::uniform(1.0))
-                .background(ThemeBrush::CardBackground)
-                .border_brush(ThemeBrush::CardStroke)
-                .content(
-                    StackPanel::new().spacing(4.0).children((
-                        TextBlock::new()
-                            .text("Mike Fara")
-                            .font_size(16.0)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .text_wrapping(TextWrapping::Wrap),
-                        body("Fara Technologies LLC"),
-                        body("New York, United States").foreground(ThemeBrush::TextSecondary),
-                    )),
                 ),
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(8.0)
-                .children((
-                    HyperlinkButton::new()
-                        .navigate_uri("https://github.com/faratech/fwdslash")
-                        .expect("static URI")
-                        .content("GitHub repository"),
-                    HyperlinkButton::new()
-                        .navigate_uri("https://github.com/faratech/fwdslash/blob/main/LICENSE")
-                        .expect("static URI")
-                        .content("MIT License"),
-                )),
-            body("Open-source software licensed under the MIT License.")
-                .foreground(ThemeBrush::TextSecondary),
-        ))
+                Border::new()
+                    .padding(Thickness::new(18.0, 16.0, 18.0, 16.0))
+                    .corner_radius(CornerRadius::uniform(8.0))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .background(ThemeBrush::CardBackground)
+                    .border_brush(ThemeBrush::CardStroke)
+                    .content(
+                        StackPanel::new().spacing(4.0).children((
+                            TextBlock::new()
+                                .text("Mike Fara")
+                                .font_size(16.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            body("Fara Technologies LLC"),
+                            body("New York, United States").foreground(ThemeBrush::TextSecondary),
+                        )),
+                    ),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        HyperlinkButton::new()
+                            .navigate_uri("https://github.com/faratech/fwdslash")
+                            .expect("static URI")
+                            .content("GitHub repository"),
+                        HyperlinkButton::new()
+                            .navigate_uri("https://github.com/faratech/fwdslash/blob/main/LICENSE")
+                            .expect("static URI")
+                            .content("MIT License"),
+                    )),
+                body("Open-source software licensed under the MIT License.")
+                    .foreground(ThemeBrush::TextSecondary),
+            ))
+            .into()
     }
 }
 
@@ -2363,14 +2409,18 @@ fn update_offer_line(offer: Option<&update::Offer>) -> Option<String> {
     }
 }
 
-fn body(text: impl Into<String>) -> TextBlock {
+fn empty_view() -> View {
+    Border::new().into()
+}
+
+fn body(text: impl AsRef<str>) -> TextBlock {
     TextBlock::new()
         .text(text)
         .font_size(14.0)
         .text_wrapping(TextWrapping::Wrap)
 }
 
-fn strong(text: impl Into<String>) -> TextBlock {
+fn strong(text: impl AsRef<str>) -> TextBlock {
     body(text).font_weight(FontWeight::SEMI_BOLD)
 }
 
@@ -2382,14 +2432,17 @@ fn page_stack(spacing: f64) -> StackPanel {
 }
 
 fn page_header(title: &'static str, subtitle: &'static str) -> View {
-    StackPanel::new().spacing(4.0).children((
-        TextBlock::new()
-            .text(title)
-            .font_size(28.0)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .text_wrapping(TextWrapping::Wrap),
-        body(subtitle).foreground(ThemeBrush::TextSecondary),
-    ))
+    StackPanel::new()
+        .spacing(4.0)
+        .children((
+            TextBlock::new()
+                .text(title)
+                .font_size(28.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .text_wrapping(TextWrapping::Wrap),
+            body(subtitle).foreground(ThemeBrush::TextSecondary),
+        ))
+        .into()
 }
 
 fn card(content: impl Into<View>) -> View {
@@ -2400,6 +2453,7 @@ fn card(content: impl Into<View>) -> View {
         .background(ThemeBrush::CardBackground)
         .border_brush(ThemeBrush::CardStroke)
         .content(content)
+        .into()
 }
 
 fn toggle_card(title: &'static str, description: &'static str, toggle: impl Into<View>) -> View {
@@ -2417,7 +2471,7 @@ fn toggle_card_detail(
 ) -> View {
     let detail: View = match detail {
         Some(text) => body(text).foreground(ThemeBrush::TextSecondary).into(),
-        None => View::empty(),
+        None => empty_view(),
     };
     card(
         Grid::new()
@@ -2598,11 +2652,14 @@ where
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
     if code == UPDATE_EXIT_TIMEOUT {
+        // Do not join pipe-drain threads after a timeout: a grandchild process
+        // may still hold the inherited stdout/stderr write ends open, which
+        // would block this worker thread indefinitely.
         return (code, String::new(), String::new());
     }
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
     (
         code,
         String::from_utf8_lossy(&stdout).into_owned(),
@@ -2800,7 +2857,7 @@ mod sweep_lock {
     pub(crate) fn release() {
         let handle = HELD.swap(0, Ordering::AcqRel);
         #[cfg(windows)]
-        if handle > 0 {
+        if handle != 0 && handle != -1 {
             // SAFETY: the handle came from `CreateMutexW` in `acquire` and is
             // closed exactly once, because the swap took it out of the static.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
@@ -2898,7 +2955,7 @@ fn activate_existing_instance() -> bool {
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SetForegroundWindow, ShowWindow,
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
         };
 
         let name = to_wide(SETTINGS_MUTEX_NAME);
@@ -2927,7 +2984,9 @@ fn activate_existing_instance() -> bool {
         for _ in 0..200 {
             let window = find_settings_window();
             if !window.is_null() {
-                ShowWindow(window, SW_RESTORE);
+                if IsIconic(window) != 0 {
+                    ShowWindow(window, SW_RESTORE);
+                }
                 SetForegroundWindow(window);
                 return true;
             }
@@ -2966,20 +3025,27 @@ unsafe fn find_settings_window() -> windows_sys::Win32::Foundation::HWND {
     unsafe extern "system" fn on_window(window: HWND, lparam: isize) -> i32 {
         unsafe {
             let state = &mut *(lparam as *mut Match);
+            let expected_len = state.title.len().saturating_sub(1);
             let length = GetWindowTextLengthW(window);
             let Ok(length) = usize::try_from(length) else {
                 return 1;
             };
-            let Some(capacity) = length
-                .checked_add(1)
-                .and_then(|value| i32::try_from(value).ok())
-            else {
+            if length != expected_len {
+                return 1;
+            }
+            let mut text = [0u16; 64];
+            if length >= text.len() {
+                return 1;
+            }
+            let Ok(capacity) = i32::try_from(text.len()) else {
                 return 1;
             };
-            let mut text = vec![0u16; length + 1];
-            GetWindowTextW(window, text.as_mut_ptr(), capacity);
+            let copied = GetWindowTextW(window, text.as_mut_ptr(), capacity);
+            let Ok(copied) = usize::try_from(copied) else {
+                return 1;
+            };
             // `title` carries its NUL; compare the caption against the rest.
-            if text.get(..length) != state.title.get(..state.title.len() - 1) {
+            if text.get(..copied) != state.title.get(..expected_len) {
                 return 1;
             }
             let mut owner = 0u32;

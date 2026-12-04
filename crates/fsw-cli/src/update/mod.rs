@@ -534,7 +534,7 @@ fn fold_result_file() -> Option<String> {
     let _ = std::fs::remove_file(&path);
     let result = parse_helper_result(&text)?;
     if fold_helper_result(&result) == Fold::ClearAvailable {
-        let _ = fsw_core::update::clear_cached_update_tag();
+        let _ = fsw_core::update::clear_update_offer();
     }
     helper_result_detail(&result)
 }
@@ -804,7 +804,6 @@ fn cmd_check(options: &Options) -> i32 {
         return Report::new("disabled", EXIT_OK).emit(options, None);
     }
     let folded = fold_result_file();
-    collect_for(options.verb);
 
     if !options.force
         && !fsw_core::update::check_is_due(fsw_core::update::last_update_check(), now_unix())
@@ -817,6 +816,7 @@ fn cmd_check(options: &Options) -> i32 {
         let _ = fsw_core::update::clear_update_offer();
         return Report::new("notDue", EXIT_OK).emit(options, folded);
     }
+    collect_for(options.verb);
 
     if !fsw_core::is_store_flavor() {
         // The GitHub flavor's check also downloads and stages the bundle;
@@ -1320,8 +1320,13 @@ fn try_store(options: &Options, available: Option<&str>, attempt: &mut StoreAtte
             if !store_keeps_watchdog(code) {
                 watchdog.cancel();
             }
-            let mut report =
-                report_for_code(code, Route::Store).available(available.map(str::to_owned));
+            if code == EXIT_OK || code == EXIT_NOTHING {
+                let _ = fsw_core::update::clear_update_offer();
+            }
+            let mut report = report_for_code(code, Route::Store);
+            if code != EXIT_NOTHING {
+                report = report.available(available.map(str::to_owned));
+            }
             if let Some(detail) = detail {
                 report = report.detail(format!("The Store install failed ({detail})."));
             }
@@ -1477,6 +1482,7 @@ fn cmd_apply_bundle(options: &Options) -> i32 {
         eprintln!("usage: fwdslash update apply-bundle --bundle <path>");
         return EXIT_USAGE;
     };
+    let _com = ComScope::new();
     match helper::register_bundle(std::path::Path::new(bundle)) {
         Ok(()) => {
             helper::write_result(&HelperResult::Completed);

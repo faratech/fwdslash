@@ -19,8 +19,9 @@ if "%fsw_alias:~2,1%"=="" goto native
 if "%fsw_alias:~2,1%"==":" goto native
 
 :resolve
+if not exist "%~dp0fwdslash.exe" goto native
 "%~dp0fwdslash.exe" cmd-list "%fsw_alias%"
-if errorlevel 3 goto native
+if "%errorlevel%"=="3" goto native
 exit /b %errorlevel%
 
 :native

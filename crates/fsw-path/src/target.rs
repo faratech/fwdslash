@@ -267,12 +267,15 @@ pub fn resolve_mnt_drive_resolved<'r>(
     if input.contains('\\') {
         return Err(ResolveError::BackslashNotAllowed);
     }
-    let drive = (drive_byte as char).to_ascii_uppercase();
+    let root_bytes = [drive_byte.to_ascii_uppercase(), b':', b'\\'];
+    let Ok(root) = core::str::from_utf8(&root_bytes) else {
+        return Ok(None);
+    };
     let tail = input
         .get(6..)
         .filter(|tail| !tail.is_empty())
         .unwrap_or("/");
-    let resolved = resolve_under_root(tail, &format!("{drive}:\\"), render_buf)?;
+    let resolved = resolve_under_root(tail, root, render_buf)?;
     Ok(Some(resolved))
 }
 
@@ -414,17 +417,8 @@ fn percent_decode(input: &str) -> Result<String, TargetError> {
             output.push((high << 4) | low);
             index += 3;
         } else {
-            let Some(character) = input
-                .get(index..)
-                .and_then(|remainder| remainder.chars().next())
-            else {
-                return Err(TargetError::Rejected(
-                    TargetRejection::InvalidPercentEncoding,
-                ));
-            };
-            let mut utf8 = [0; 4];
-            output.extend_from_slice(character.encode_utf8(&mut utf8).as_bytes());
-            index += character.len_utf8();
+            output.push(byte);
+            index += 1;
         }
     }
     String::from_utf8(output)
@@ -487,11 +481,15 @@ fn has_other_uri_scheme(input: &str) -> bool {
     colon > 1
         && input.as_bytes().get(..colon).is_some_and(|scheme| {
             scheme.iter().enumerate().all(|(index, byte)| {
-                byte.is_ascii_alphanumeric()
-                    || *byte == b'+'
-                    || *byte == b'-'
-                    || *byte == b'.'
-                    || (index > 0 && *byte == b'_')
+                if index == 0 {
+                    byte.is_ascii_alphabetic()
+                } else {
+                    byte.is_ascii_alphanumeric()
+                        || *byte == b'+'
+                        || *byte == b'-'
+                        || *byte == b'.'
+                        || *byte == b'_'
+                }
             })
         })
 }
@@ -586,6 +584,11 @@ mod tests {
         assert_eq!(
             resolve_user_target("%USERPROFILE%", None::<&Context<'_, [&str]>>, None, None),
             Err(TargetError::NotHandled)
+        );
+        // Non-alphabetic prefixes before ':' are not RFC 3986 URI schemes.
+        assert_eq!(
+            resolve_user_target("12:34", None::<&Context<'_, [&str]>>, None, None),
+            Err(TargetError::NeedsContext)
         );
     }
 }

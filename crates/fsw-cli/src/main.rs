@@ -204,6 +204,11 @@ fn start_broker() -> i32 {
         // the mutex and the class window belongs to some other instance. Only
         // ever close the window our own process owns.
         let state = broker_state(1000);
+        if state == BrokerState::Active {
+            CloseHandle(process.hProcess);
+            println!("Forward Slash Windows broker is active.");
+            return 0;
+        }
         if state == BrokerState::Paused {
             // A paused broker (ours or not) is healthy; surface the pause.
             CloseHandle(process.hProcess);
@@ -418,8 +423,14 @@ fn set_settings_protocol(enabled: bool) -> i32 {
                     return 1;
                 }
             };
-            let _ = root.set_string("", "URL:Forward Slash Windows");
-            let _ = root.set_string("URL Protocol", "");
+            if let Err(e) = root
+                .set_string("", "URL:Forward Slash Windows")
+                .and_then(|()| root.set_string("URL Protocol", ""))
+            {
+                let _ = CURRENT_USER.remove_tree(PROTOCOL_KEY);
+                eprintln!("Unable to complete the fwdslash URI registration. Error {e:?}.");
+                return 1;
+            }
 
             let cmd_k = match CURRENT_USER.create(&command_key) {
                 Ok(k) => k,
@@ -458,12 +469,17 @@ fn set_settings_protocol(enabled: bool) -> i32 {
 
 fn set_windows_integration(enabled: bool) -> i32 {
     if enabled {
-        if set_settings_protocol(true) != 0 || set_startup(true) != 0 {
+        if set_settings_protocol(true) != 0 {
+            return 1;
+        }
+        if set_startup(true) != 0 {
+            let _ = set_settings_protocol(false);
             return 1;
         }
         let started = start_broker();
         if started != 0 {
-            set_startup(false);
+            let _ = set_startup(false);
+            let _ = set_settings_protocol(false);
         }
         started
     } else {
@@ -546,6 +562,7 @@ fn format_resolve_error(err: ResolveError, distributions: &[String]) -> String {
 }
 
 fn json_escape(s: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -554,6 +571,9 @@ fn json_escape(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
             other => out.push(other),
         }
     }
@@ -893,15 +913,25 @@ fn list_directory(target: &str) -> Result<i32, u32> {
             return Err(GetLastError());
         }
 
-        loop {
-            let name = from_u16_slice(&entry.cFileName);
-            if name != "." && name != ".." {
-                let is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                println!("{}{}", if is_dir { "[dir]  " } else { "       " }, name);
+        {
+            use std::io::{BufWriter, Write};
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            loop {
+                let name = from_u16_slice(&entry.cFileName);
+                if name != "." && name != ".." {
+                    let is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let _ = writeln!(
+                        out,
+                        "{}{}",
+                        if is_dir { "[dir]  " } else { "       " },
+                        name
+                    );
+                }
+                if FindNextFileW(search, &raw mut entry) == 0 {
+                    break;
+                }
             }
-            if FindNextFileW(search, &raw mut entry) == 0 {
-                break;
-            }
+            let _ = out.flush();
         }
         let final_err = GetLastError();
         FindClose(search);
@@ -1396,6 +1426,14 @@ fn main() {
         "list" if args.len() == 3 => cmd_list(&args[2]),
         "cmd-list" if args.len() == 3 => cmd_cmd_list(&args[2]),
         "cmd-cd" if args.len() == 3 => cmd_shell_cd(operand),
+        "cmd-cd" if args.len() == 4 && args[2] == "--from-env" => {
+            if let Ok(value) = env::var(&args[3]) {
+                cmd_shell_cd(&value)
+            } else {
+                println!(":native");
+                3
+            }
+        }
         "shell-resolve" if args.len() == 3 => cmd_shell_resolve(operand),
         "doctor" => {
             if args.len() == 3 {
@@ -1506,17 +1544,17 @@ fn main() {
         // apply verbs live behind this one arm -- and so does the only
         // CoInitializeEx in the binary.
         "update" if args.len() >= 3 => update::run(args.get(2..).unwrap_or_default()),
-        "start" => start_broker(),
-        "stop" => stop_broker(),
-        "install" => set_windows_integration(true),
+        "start" if args.len() == 2 => start_broker(),
+        "stop" if args.len() == 2 => stop_broker(),
+        "install" if args.len() == 2 => set_windows_integration(true),
         // The orphan self-clean a leftover shell hook runs on the next shell
         // start after the product was removed without running code, e.g. an
         // MSIX uninstall (#37). It confirms the product is gone, then removes
         // every trace including its own directory.
-        "uninstall" if args.get(2).map(String::as_str) == Some("--orphaned") => {
+        "uninstall" if args.len() == 3 && args.get(2).map(String::as_str) == Some("--orphaned") => {
             adapters::cleanup_orphaned()
         }
-        "uninstall" => {
+        "uninstall" if args.len() == 2 => {
             // Sweep the shell adapters first so their helper state (payload,
             // markers, profile blocks) goes with the rest of the product.
             let sweep = adapters::sweep_uninstall();

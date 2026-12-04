@@ -16,7 +16,9 @@ function Resolve-ForwardSlashWindowsTarget {
     # returns the kind, the target and the distribution list together. That
     # snapshot includes the global pause, so a paused product comes back as
     # kind:'native' and the module never opens the settings key itself (#135).
+    $previousExitCode = $global:LASTEXITCODE
     $output = & $script:FswController shell-resolve $Path 2>$null
+    $global:LASTEXITCODE = $previousExitCode
     if (-not $output) {
         return $null
     }
@@ -41,6 +43,7 @@ function Resolve-ForwardSlashWindowsTarget {
             Target        = ''
             Distributions = @()
             Message       = [string]$data.error
+            Informational = $false
         }
     }
     if (-not $data.PSObject.Properties['kind']) {
@@ -112,6 +115,21 @@ function Invoke-ForwardSlashWindowsChildItem {
     $original = @($args)
     $forward = @($args)
     $pathIndexes = Get-ForwardSlashWindowsPathIndex -Arguments $forward
+
+    # No slash argument: never spawn the controller, never read a setting.
+    # The global pause is decided by shell-resolve itself -- it answers
+    # kind:'native' when Disabled is set (#135), so the module no longer
+    # duplicates the settings key literal that crates/fsw-core/src/lib.rs
+    # owns for the rest of the product.
+    if ($pathIndexes.Count -eq 0) {
+        if ($MyInvocation.ExpectingInput) {
+            $input | Microsoft.PowerShell.Management\Get-ChildItem @forward
+        } else {
+            Microsoft.PowerShell.Management\Get-ChildItem @forward
+        }
+        return
+    }
+
     # This passthrough wrapper has no parameter binder of its own. Preserve
     # the caller's common error action when reporting a resolver rejection,
     # including native aliases, unambiguous abbreviations and colon syntax.
@@ -124,16 +142,6 @@ function Invoke-ForwardSlashWindowsChildItem {
             $errorParameters.ErrorAction = $original[$index + 1]
             $index++
         }
-    }
-
-    # No slash argument: never spawn the controller, never read a setting.
-    # The global pause is decided by shell-resolve itself -- it answers
-    # kind:'native' when Disabled is set (#135), so the module no longer
-    # duplicates the settings key literal that crates/fsw-core/src/lib.rs
-    # owns for the rest of the product.
-    if ($pathIndexes.Count -eq 0) {
-        Microsoft.PowerShell.Management\Get-ChildItem @forward
-        return
     }
 
     $rootDistributions = $null
@@ -251,7 +259,10 @@ function Resolve-ForwardSlashWindowsLocationTarget {
         # arguments already look like '..', so an ordinary 'cd ..' anywhere
         # else still pays nothing. Paused, shell-resolve answers 'native' and
         # the native error stands (#135).
-        if (-not (Test-ForwardSlashWindowsParentReference -Arguments @($BoundParameters.Values))) {
+        $parentArgs = @()
+        if ($BoundParameters.ContainsKey('Path')) { $parentArgs += $BoundParameters['Path'] }
+        if ($BoundParameters.ContainsKey('LiteralPath')) { $parentArgs += $BoundParameters['LiteralPath'] }
+        if (-not (Test-ForwardSlashWindowsParentReference -Arguments $parentArgs)) {
             return $null
         }
         if (-not (Get-ForwardSlashWindowsDistributionRoot)) {

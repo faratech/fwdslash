@@ -337,11 +337,21 @@ fn recover_payload_swap_at(install_root: &Path) -> Result<(), AdapterError> {
 /// byte-identical to their sources. PE alignment often gives different builds
 /// the same file length, so length alone cannot establish this.
 fn payload_matches(root: &Path, module_source: &Path, controller: &Path) -> bool {
-    let same_bytes =
-        |deployed: &Path, source: &Path| match (std::fs::read(deployed), std::fs::read(source)) {
+    let same_bytes = |deployed: &Path, source: &Path| {
+        let Ok(left_meta) = std::fs::metadata(deployed) else {
+            return false;
+        };
+        let Ok(right_meta) = std::fs::metadata(source) else {
+            return false;
+        };
+        if left_meta.len() != right_meta.len() {
+            return false;
+        }
+        match (std::fs::read(deployed), std::fs::read(source)) {
             (Ok(left), Ok(right)) => left == right,
             _ => false,
-        };
+        }
+    };
     root.is_dir()
         && same_bytes(&root.join("ForwardSlashWindows.psm1"), module_source)
         && same_bytes(&root.join("fwdslash.exe"), controller)
@@ -614,6 +624,7 @@ fn commit_install(transaction: &mut InstallTransaction) -> Result<(), AdapterErr
 
     reg::set_string(&key, "State", "installed")?;
     verify_aliases(edition)?;
+    transaction.payload.commit()?;
     super::write_atomic(
         &transaction.state_journal,
         format!("committed\n{}", transaction.transaction_id).as_bytes(),
@@ -1473,11 +1484,13 @@ pub fn upgrade(
     };
     let current = std::fs::read(&profile_path).unwrap_or_default();
     let encoding = profile::detect_encoding(&current);
+    let expected_block = block_for(false)?;
     let desired = profile::encode(&block_for(values.original_present)?, encoding);
     let blocks = profile::parse_blocks(&current);
     let stable = blocks.len() == 1
-        && blocks.first().is_some_and(|block| !block.is_legacy())
-        && profile::find_subslice(&current, &desired).is_some();
+        && blocks
+            .first()
+            .is_some_and(|block| !block.is_legacy() && block.text == expected_block);
     if !stable {
         if !user_initiated {
             return Ok(UpgradeOutcome::NeedsConfirmation);

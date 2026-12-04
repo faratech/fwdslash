@@ -1,25 +1,45 @@
 #![doc = include_str!("../readme.md")]
 
-mod app;
-mod core;
-mod element;
+mod application;
+mod component;
+mod declaration;
 mod generated;
+mod ir;
 mod native;
+mod reconcile;
 mod reference;
-#[cfg(any(test, feature = "test"))]
-pub mod test;
+mod sealed {
+    pub trait PayloadCallback<T> {}
+    pub trait Sealed {}
+    pub trait UnitCallback {}
+}
+mod window;
 
+use std::any::*;
+use std::cell::*;
+use std::collections::*;
+use std::fmt;
+use std::marker::PhantomData;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::rc::{Weak, *};
+use std::sync::atomic::*;
+use std::sync::{Weak as SyncWeak, *};
+use std::time::*;
+
+pub use application::*;
+pub(crate) use sealed::Sealed;
+
+pub use component::*;
+pub use declaration::*;
 use generated::*;
-#[cfg(test)]
-pub(crate) use test::*;
-
-pub use app::*;
-pub use core::public::*;
-pub use element::*;
-pub use generated::public::*;
-pub use reference::{
-    CompositionHostError, CompositionHostEvent, ElementObservation, ElementRef, FocusControl,
-    FocusError, ImageSourceError, IntegrationError, ReferenceControl, SwapChainPanelError,
-    SwapChainPanelEvent, WebView2Error, WindowRef,
-};
+use ir::*;
+use native::*;
+pub use native::{App, ScreenPoint, WindowTitleBarHeight};
+use reconcile::*;
+pub use reference::*;
+pub use window::*;
 pub use windows_time::{DateTime, TimeSpan};
+
+#[cfg(test)]
+mod tests;

@@ -423,26 +423,34 @@ impl PolicyStatus {
 /// asked is simply absent from the result.
 #[cfg(windows)]
 pub fn execution_policy_statuses() -> Vec<PolicyStatus> {
-    let mut statuses = Vec::new();
-    for edition in [
+    let editions = [
         state::Edition::WindowsPowerShell,
         state::Edition::PowerShell,
-    ] {
-        let Some((reported, verdict)) = powershell::execution_policy_verdict(edition) else {
-            continue;
-        };
-        let status = state::policy_health_status(&reported, &verdict);
-        statuses.push(PolicyStatus {
-            edition,
-            reported: reported.trim().to_string(),
-            blocked: verdict.is_blocked(),
-            remedy: verdict
-                .blocked()
-                .map_or_default(|block| block.remedy.clone()),
-            status,
-        });
-    }
-    statuses
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = editions
+            .into_iter()
+            .map(|edition| {
+                scope.spawn(move || {
+                    let (reported, verdict) = powershell::execution_policy_verdict(edition)?;
+                    let status = state::policy_health_status(&reported, &verdict);
+                    Some(PolicyStatus {
+                        edition,
+                        reported: reported.trim().to_string(),
+                        blocked: verdict.is_blocked(),
+                        remedy: verdict
+                            .blocked()
+                            .map_or_default(|block| block.remedy.clone()),
+                        status,
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
 }
 
 #[cfg(windows)]
@@ -793,6 +801,7 @@ pub fn cleanup_script_body(
          rd /s /q \"{payload_dir}\\PowerShell\"\r\n\
          rd \"{payload_dir}\" 2>nul\r\n\
          \"{schtasks}\" /delete /tn \"{task_name}\" /f >nul 2>&1\r\n\
+         del /q \"%~dpn0.xml\" >nul 2>&1\r\n\
          del /q \"%~f0\"\r\n"
     ))
 }
@@ -1248,8 +1257,8 @@ pub fn real_make_dir(path: &Path) -> Result<(), AdapterError> {
         .path()
         .ok_or_else(|| AdapterError::new("cmd.exe was not found."))?;
     let output = Command::new(cmd)
-        .args(["/c", "mkdir"])
-        .arg(path)
+        .args(["/d", "/c", "mkdir \"%FSW_DIR%\""])
+        .env("FSW_DIR", path)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|error| AdapterError::new(&format!("mkdir could not be started ({error}).")))?;
@@ -1280,15 +1289,16 @@ pub fn real_copy_file(source: &Path, destination_dir: &Path) -> Result<(), Adapt
     let cmd = fsw_core::SystemBinary::Cmd
         .path()
         .ok_or_else(|| AdapterError::new("cmd.exe was not found."))?;
+    let destination = destination_dir.join(file_name);
     let output = Command::new(cmd)
-        .args(["/c", "copy", "/y"])
-        .arg(source)
-        .arg(destination_dir.join(file_name))
+        .args(["/d", "/c", "copy /y /b \"%FSW_SRC%\" \"%FSW_DST%\""])
+        .env("FSW_SRC", source)
+        .env("FSW_DST", &destination)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|error| AdapterError::new(&format!("copy could not be started ({error}).")))?;
-    if output.status.success() && destination_dir.join(file_name).is_file() {
-        let copied = std::fs::metadata(destination_dir.join(file_name)).map(|data| data.len());
+    if output.status.success() && destination.is_file() {
+        let copied = std::fs::metadata(&destination).map(|data| data.len());
         let original = std::fs::metadata(source).map(|data| data.len());
         if let (Ok(copied), Ok(original)) = (copied, original)
             && copied != original

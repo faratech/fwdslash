@@ -980,9 +980,12 @@ pub mod windows_impl {
     /// a user dismissal must call — clearing only the label would leave the
     /// pending flag to bring the banner straight back as an unnamed offer.
     pub fn clear_update_offer() -> Result<(), u32> {
-        let label = crate::delete_setting(AVAILABLE_UPDATE_VALUE);
-        let pending = set_store_update_pending(false);
-        let attempt = crate::delete_setting(STORE_UPDATE_ATTEMPT_VALUE);
+        let label = crate::settings_write::delete_setting_quiet(AVAILABLE_UPDATE_VALUE);
+        let pending = crate::settings_write::delete_setting_quiet(STORE_UPDATE_PENDING_VALUE);
+        let attempt = crate::settings_write::delete_setting_quiet(STORE_UPDATE_ATTEMPT_VALUE);
+        if label.is_ok() || pending.is_ok() || attempt.is_ok() {
+            crate::broadcast_state_changed();
+        }
         label.and(pending).and(attempt)
     }
 
@@ -1014,11 +1017,21 @@ pub mod windows_impl {
     #[must_use]
     pub fn cached_offer() -> Option<super::Offer> {
         let current = crate::package_version()?;
-        super::offer_from_state(
-            &current,
-            cached_update_tag().as_deref(),
-            store_update_pending(),
-        )
+        let (tag, store_pending) =
+            CURRENT_USER
+                .open(FSW_SETTINGS_KEY)
+                .ok()
+                .map_or((None, false), |key| {
+                    let tag = key
+                        .get_string(AVAILABLE_UPDATE_VALUE)
+                        .ok()
+                        .filter(|value| !value.is_empty());
+                    let pending = key
+                        .get_u32(STORE_UPDATE_PENDING_VALUE)
+                        .is_ok_and(|value| value != 0);
+                    (tag, pending)
+                });
+        super::offer_from_state(&current, tag.as_deref(), store_pending)
     }
 
     /// Records that a check attempt happened, whatever the outcome: an
@@ -1057,12 +1070,6 @@ pub mod windows_impl {
     )]
     fn sha256_hex(input: &[u8]) -> Option<String> {
         let bit_length = (input.len() as u64).checked_mul(8)?;
-        let mut bytes = input.to_vec();
-        bytes.push(0x80);
-        while bytes.len() % 64 != 56 {
-            bytes.push(0);
-        }
-        bytes.extend_from_slice(&bit_length.to_be_bytes());
 
         let mut state = [
             0x6a09_e667_u32,
@@ -1140,7 +1147,7 @@ pub mod windows_impl {
             0xbef9_a3f7,
             0xc671_78f2,
         ];
-        for block in bytes.chunks_exact(64) {
+        let compress = |state: &mut [u32; 8], block: &[u8]| -> Option<()> {
             let mut words = [0_u32; 64];
             for (index, word) in words[..16].iter_mut().enumerate() {
                 *word = u32::from_be_bytes(block[index * 4..index * 4 + 4].try_into().ok()?);
@@ -1157,7 +1164,7 @@ pub mod windows_impl {
                     .wrapping_add(words[index - 7])
                     .wrapping_add(s1);
             }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
             for index in 0..64 {
                 let choose = (e & f) ^ ((!e) & g);
                 let majority = (a & b) ^ (a & c) ^ (b & c);
@@ -1186,6 +1193,21 @@ pub mod windows_impl {
             state[5] = state[5].wrapping_add(f);
             state[6] = state[6].wrapping_add(g);
             state[7] = state[7].wrapping_add(h);
+            Some(())
+        };
+        let chunks = input.chunks_exact(64);
+        let remainder = chunks.remainder();
+        for block in chunks {
+            compress(&mut state, block)?;
+        }
+        // Pad the trailing remainder (< 64 bytes) into a stack buffer (1 or 2 blocks).
+        let mut tail = [0_u8; 128];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        tail[remainder.len()] = 0x80;
+        let pad_len = if remainder.len() < 56 { 64 } else { 128 };
+        tail[pad_len - 8..pad_len].copy_from_slice(&bit_length.to_be_bytes());
+        for block in tail[..pad_len].chunks_exact(64) {
+            compress(&mut state, block)?;
         }
         let mut output = String::with_capacity(64);
         use std::fmt::Write;
@@ -1193,6 +1215,47 @@ pub mod windows_impl {
             write!(&mut output, "{word:08x}").ok()?;
         }
         Some(output)
+    }
+
+    /// Reads a `WinHTTP` response body in bounded 64 KiB chunks up to 128 MiB,
+    /// returning `None` on any query/read failure or size overflow.
+    unsafe fn read_winhttp_body(request: *mut std::ffi::c_void) -> Option<Vec<u8>> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
+
+        const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_CHUNK_BYTES: u32 = 64 * 1024;
+
+        let mut body = Vec::new();
+        loop {
+            let mut available = 0_u32;
+            if unsafe { WinHttpQueryDataAvailable(request, &raw mut available) } == 0 {
+                return None;
+            }
+            if available == 0 {
+                return Some(body);
+            }
+            let to_read = available.min(MAX_CHUNK_BYTES);
+            let new_len = body.len().checked_add(to_read as usize)?;
+            if new_len > MAX_BODY_BYTES {
+                return None;
+            }
+            let old_len = body.len();
+            body.resize(new_len, 0);
+            let mut read = 0_u32;
+            let ok = unsafe {
+                WinHttpReadData(
+                    request,
+                    body.as_mut_ptr().add(old_len).cast::<c_void>(),
+                    to_read,
+                    &raw mut read,
+                )
+            } != 0;
+            if !ok {
+                return None;
+            }
+            body.truncate(old_len + read as usize);
+        }
     }
 
     /// A bounded HTTPS GET with `WinHTTP`. Hosts and paths are supplied by this
@@ -1203,8 +1266,8 @@ pub mod windows_impl {
         use windows_sys::Win32::Networking::WinHttp::{
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-            WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-            WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+            WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
+            WinHttpSetTimeouts,
         };
 
         let agent = wide("ForwardSlashWindows/1");
@@ -1263,38 +1326,15 @@ pub mod windows_impl {
                 ) != 0
                     && status == 200
             };
-            let mut body = Vec::new();
-            if status_ok {
-                loop {
-                    let mut available = 0_u32;
-                    if WinHttpQueryDataAvailable(request, &raw mut available) == 0 || available == 0
-                    {
-                        break;
-                    }
-                    let mut chunk = vec![0_u8; available as usize];
-                    let mut read = 0_u32;
-                    if WinHttpReadData(
-                        request,
-                        chunk.as_mut_ptr().cast::<c_void>(),
-                        available,
-                        &raw mut read,
-                    ) == 0
-                    {
-                        body.clear();
-                        break;
-                    }
-                    chunk.truncate(read as usize);
-                    body.extend_from_slice(&chunk);
-                    if body.len() > 128 * 1024 * 1024 {
-                        body.clear();
-                        break;
-                    }
-                }
-            }
+            let body = if status_ok {
+                read_winhttp_body(request)
+            } else {
+                None
+            };
             WinHttpCloseHandle(request);
             WinHttpCloseHandle(connection);
             WinHttpCloseHandle(session);
-            status_ok.then_some(body)
+            body
         }
     }
 
@@ -1403,9 +1443,8 @@ pub mod windows_impl {
         if url != expected_url {
             return Err(UpdateVerificationError::UntrustedOrigin);
         }
-        let update_dir = update_directory_path().ok_or(UpdateVerificationError::DigestMismatch)?;
-        std::fs::create_dir_all(&update_dir)
-            .map_err(|_| UpdateVerificationError::DigestMismatch)?;
+        let update_dir = update_directory_path().ok_or(UpdateVerificationError::IoFailure)?;
+        std::fs::create_dir_all(&update_dir).map_err(|_| UpdateVerificationError::IoFailure)?;
         let destination = update_dir.join(bundle_name(tag));
         // One source for the URL: the same allow-listed address the release
         // JSON had to match, split into the host https_get dials and the path
@@ -1413,24 +1452,29 @@ pub mod windows_impl {
         let path = expected_url
             .strip_prefix(GITHUB_PREFIX)
             .ok_or(UpdateVerificationError::UntrustedOrigin)?;
-        let body = https_get("github.com", path).ok_or(UpdateVerificationError::UntrustedOrigin)?;
-        if sha256_hex(&body).as_deref() != Some(digest) {
+        let body = https_get("github.com", path).ok_or(UpdateVerificationError::IoFailure)?;
+        if !sha256_hex(&body)
+            .as_deref()
+            .is_some_and(|computed| computed.eq_ignore_ascii_case(digest))
+        {
             return Err(UpdateVerificationError::DigestMismatch);
         }
         // Do not discard the last known-good deferred bundle until the new
         // body has been fully received and digest-verified.
         let temporary =
             update_dir.join(format!(".{}.{}.part", bundle_name(tag), std::process::id()));
-        std::fs::write(&temporary, body).map_err(|_| UpdateVerificationError::DigestMismatch)?;
-        if destination.exists() {
-            std::fs::remove_file(&destination)
-                .map_err(|_| UpdateVerificationError::DigestMismatch)?;
+        std::fs::write(&temporary, body).map_err(|_| UpdateVerificationError::IoFailure)?;
+        if destination.exists() && std::fs::remove_file(&destination).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(UpdateVerificationError::IoFailure);
         }
-        std::fs::rename(&temporary, &destination)
-            .map_err(|_| UpdateVerificationError::DigestMismatch)?;
+        if std::fs::rename(&temporary, &destination).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(UpdateVerificationError::IoFailure);
+        }
         prune_bundles(&update_dir, destination.file_name());
         std::fs::write(destination.with_extension("msixbundle.sha256"), digest)
-            .map_err(|_| UpdateVerificationError::DigestMismatch)?;
+            .map_err(|_| UpdateVerificationError::IoFailure)?;
         Ok(destination)
     }
 
@@ -1470,12 +1514,23 @@ pub mod windows_impl {
     #[must_use]
     pub fn run_update_check(force: bool) -> UpdateOutcome {
         let running_version = package_version().unwrap_or_else(|| crate::FSW_VERSION.to_string());
+        let store_flavor = is_store_flavor();
+        let (stored_auto, last_check) =
+            CURRENT_USER
+                .open(FSW_SETTINGS_KEY)
+                .ok()
+                .map_or((None, None), |key| {
+                    (
+                        key.get_u32(AUTO_UPDATE_VALUE).ok(),
+                        key.get_u64(LAST_UPDATE_CHECK_VALUE).ok(),
+                    )
+                });
         let context = super::GithubCheckContext {
             packaged: crate::has_package_identity(),
-            store_flavor: is_store_flavor(),
-            auto_update: read_auto_update_enabled(),
+            store_flavor,
+            auto_update: super::auto_update_from_value(stored_auto, store_flavor),
             force,
-            last_check: last_update_check(),
+            last_check,
             now: now_unix(),
             running_version: &running_version,
         };
