@@ -90,7 +90,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fsw-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "fsw-path",
  "windows-registry",
@@ -99,11 +99,11 @@ dependencies = [
 
 [[package]]
 name = "fsw-path"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "fswbroker"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "embed-resource",
  "fsw-core",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "fswsettings"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "embed-resource",
  "fsw-core",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "fwdslash"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "embed-resource",
  "fsw-core",

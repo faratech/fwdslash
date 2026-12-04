@@ -1484,3 +1484,38 @@ fn base64_utf16le_matches_known_vectors() {
     let expected: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     assert_eq!(decoded, expected);
 }
+
+#[cfg(windows)]
+#[test]
+fn real_make_dir_and_copy_file_handle_spaces_and_metacharacters() {
+    let base = std::env::temp_dir().join(format!("fsw-cmd-test-{}", super::new_transaction_id()));
+    let target_dir = base.join("dir with spaces & ampersand").join("PowerShell");
+    let source_dir = base.join("src with spaces & ampersand");
+    let source_file = source_dir.join("payload.bin");
+    let payload = b"before-eof\x1aafter-eof\r\n";
+
+    let make_src = super::real_make_dir(&source_dir);
+    assert!(
+        make_src.is_ok(),
+        "real_make_dir source failed: {make_src:?}"
+    );
+    let make_dst = super::real_make_dir(&target_dir);
+    assert!(
+        make_dst.is_ok(),
+        "real_make_dir target failed: {make_dst:?}"
+    );
+    assert!(target_dir.is_dir());
+
+    let wrote = std::fs::write(&source_file, payload);
+    assert!(wrote.is_ok(), "write source failed: {wrote:?}");
+
+    let copied = super::real_copy_file(&source_file, &target_dir);
+    assert!(copied.is_ok(), "real_copy_file failed: {copied:?}");
+
+    let read_back = std::fs::read(target_dir.join("payload.bin"));
+    let _ = std::fs::remove_dir_all(&base);
+    let Ok(bytes) = read_back else {
+        panic!("could not read copied payload: {read_back:?}");
+    };
+    assert_eq!(bytes, payload);
+}

@@ -896,24 +896,20 @@ fn spawn_detached_delete(payload: &Path) {
     let Some(ping) = fsw_core::SystemBinary::Ping.path() else {
         return;
     };
-    let Some(payload) = cleanup_batch_path(payload) else {
-        return;
-    };
     let system32 = cmd
         .parent()
         .unwrap_or_else(|| Path::new(r"C:\Windows\System32"));
-    let command = format!(
-        "\"{}\" -n 3 127.0.0.1 >nul & rd /s /q \"{payload}\\cmd\" & \
-         rd /s /q \"{payload}\\PowerShell\" & \
-         rd \"{payload}\" 2>nul",
-        ping.display()
-    );
     for flags in [
         CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
         CREATE_NO_WINDOW | DETACHED_PROCESS,
     ] {
         let spawned = Command::new(&cmd)
-            .args(["/c", &command])
+            .args(["/d", "/s", "/c"])
+            .raw_arg(
+                r#"""%FSW_PING%" -n 3 127.0.0.1 >nul & rd /s /q "%FSW_PAYLOAD%\cmd" & rd /s /q "%FSW_PAYLOAD%\PowerShell" & rd "%FSW_PAYLOAD%" 2>nul""#,
+            )
+            .env("FSW_PING", &ping)
+            .env("FSW_PAYLOAD", payload)
             .current_dir(system32)
             .creation_flags(flags)
             .stdin(std::process::Stdio::null())
@@ -1257,7 +1253,8 @@ pub fn real_make_dir(path: &Path) -> Result<(), AdapterError> {
         .path()
         .ok_or_else(|| AdapterError::new("cmd.exe was not found."))?;
     let output = Command::new(cmd)
-        .args(["/d", "/c", "mkdir \"%FSW_DIR%\""])
+        .args(["/d", "/s", "/c"])
+        .raw_arg(r#""mkdir "%FSW_DIR%"""#)
         .env("FSW_DIR", path)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -1291,7 +1288,8 @@ pub fn real_copy_file(source: &Path, destination_dir: &Path) -> Result<(), Adapt
         .ok_or_else(|| AdapterError::new("cmd.exe was not found."))?;
     let destination = destination_dir.join(file_name);
     let output = Command::new(cmd)
-        .args(["/d", "/c", "copy /y /b \"%FSW_SRC%\" \"%FSW_DST%\""])
+        .args(["/d", "/s", "/c"])
+        .raw_arg(r#""copy /y /b "%FSW_SRC%" "%FSW_DST%"""#)
         .env("FSW_SRC", source)
         .env("FSW_DST", &destination)
         .creation_flags(CREATE_NO_WINDOW)

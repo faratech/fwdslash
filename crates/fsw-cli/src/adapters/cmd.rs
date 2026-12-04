@@ -439,7 +439,8 @@ pub fn uninstall() -> Result<(), AdapterError> {
             return Err(AdapterError::new("cmd.exe was not found."));
         };
         let _ = Command::new(cmd)
-            .args(["/d", "/c", "rmdir /s /q \"%FSW_RMDIR%\""])
+            .args(["/d", "/s", "/c"])
+            .raw_arg(r#""rmdir /s /q "%FSW_RMDIR%"""#)
             .env("FSW_RMDIR", &removal_path)
             .creation_flags(0x0800_0000)
             .status();
