@@ -1294,3 +1294,10 @@ fn a_failure_is_never_mistaken_for_nothing_to_install() {
         other => panic!("a released callback must be a failure, got {other:?}"),
     }
 }
+
+#[test]
+fn apply_store_accepts_only_this_products_store_id() {
+    assert!(super::is_expected_store_product(fsw_core::STORE_PRODUCT_ID));
+    assert!(!super::is_expected_store_product("9NBLGGH4NNS1"));
+    assert!(!super::is_expected_store_product(""));
+}

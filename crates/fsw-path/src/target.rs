@@ -312,6 +312,9 @@ fn native_target(
         return Err(TargetError::Rejected(TargetRejection::DevicePath));
     }
     let native_path = normalize_native_path(input)?;
+    if is_device_path(&native_path) {
+        return Err(TargetError::Rejected(TargetRejection::DevicePath));
+    }
     let kind = if native_path.starts_with(r"\\") {
         TargetKind::NativeUNC
     } else {
@@ -499,7 +502,16 @@ fn looks_like_shell_expansion(input: &str) -> bool {
 }
 
 fn is_device_path(input: &str) -> bool {
-    input.starts_with("\\\\?\\") || input.starts_with("\\\\.\\") || input.starts_with("\\??\\")
+    let bytes = input.as_bytes();
+    matches!(
+        (bytes.first(), bytes.get(1), bytes.get(2), bytes.get(3)),
+        (
+            Some(b'\\'),
+            Some(b'\\'),
+            Some(b'?' | b'.'),
+            Some(b'\\' | b'/')
+        ) | (Some(b'\\'), Some(b'?'), Some(b'?'), Some(b'\\' | b'/'))
+    )
 }
 
 fn is_absolute_native_path(input: &str) -> bool {
@@ -568,6 +580,19 @@ mod tests {
             resolve_user_target(r"\\?\\C:\\secret", None::<&Context<'_, [&str]>>, None, None),
             Err(TargetError::Rejected(TargetRejection::DevicePath))
         );
+        for device in [
+            r"\\./pipe/foo",
+            r"\\./PhysicalDrive0/x",
+            r"\\?/UNC/server/share",
+            r"\\?/C:/Windows",
+            r"\??/C:/Windows",
+        ] {
+            assert_eq!(
+                resolve_user_target(device, None::<&Context<'_, [&str]>>, None, None),
+                Err(TargetError::Rejected(TargetRejection::DevicePath)),
+                "{device}"
+            );
+        }
     }
 
     #[test]

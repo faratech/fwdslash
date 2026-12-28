@@ -518,8 +518,14 @@ fn block_text_renders_the_guarded_form() {
         !block.contains("Set-Alias"),
         "no Utility cmdlet at profile time"
     );
-    // No slash argument means no import and no registry read at all.
-    assert!(block.contains("    Microsoft.PowerShell.Management\\Get-ChildItem @args\r\n"));
+    // No slash argument means no import and no registry read at all, and
+    // pipeline input is preserved before the first slash argument loads the
+    // module.
+    assert!(block.contains("    if ($MyInvocation.ExpectingInput) {\r\n"));
+    assert!(
+        block.contains("        $input | Microsoft.PowerShell.Management\\Get-ChildItem @args\r\n")
+    );
+    assert!(block.contains("        Microsoft.PowerShell.Management\\Get-ChildItem @args\r\n"));
     assert!(block.ends_with("# <<< Forward Slash Windows <<<\r\n"));
     // The whole point of #127: no version and no transaction id anywhere, so
     // the bytes are identical release to release and the Documents write that

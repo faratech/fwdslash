@@ -106,6 +106,13 @@ try {
     Microsoft.PowerShell.Management\Pop-Location -StackName fsw-stub
     Assert-Location -Expected $native -Message 'stub pushd keeps its caller named stack'
     Invoke-FswStubChildItem -LiteralPath $base | Out-Null
+    $pipeSentinel = Join-Path $native 'pipe-sentinel.txt'
+    New-Item -ItemType File -Path $pipeSentinel | Out-Null
+    Microsoft.PowerShell.Management\Set-Location -LiteralPath $base
+    $piped = @((Get-Item -LiteralPath $native) | Invoke-FswStubChildItem)
+    Remove-Item -LiteralPath $pipeSentinel -Force
+    Assert-Equal -Expected 1 -Actual $piped.Count -Message 'stub dir forwards pipeline input before module load'
+    Assert-Equal -Expected 'pipe-sentinel.txt' -Actual $piped[0].Name -Message 'stub dir lists piped directory rather than cwd'
     Assert-Equal -Expected $null -Actual (Get-Module -Name ForwardSlashWindows) -Message 'native arguments never load the module'
 
     # First slash argument: the module loads and its Set-Alias -Force re-points
@@ -296,6 +303,31 @@ try {
     Microsoft.PowerShell.Management\Set-Location -LiteralPath $base
     Invoke-ForwardSlashWindowsSetLocation -Path '..'
     Assert-Location -Expected $temporaryRoot -Message 'cd .. away from a distribution root stays native'
+
+    # Fresh-session StrictMode guard: Resolve-ForwardSlashWindowsTarget must
+    # not throw VariableIsUndefined or leak LASTEXITCODE when no native command
+    # has run yet in the session.
+    $cleanModule = Import-Module -Name $modulePath -Force -PassThru
+    $stubController = Join-Path $temporaryRoot 'exit-3.cmd'
+    Set-Content -LiteralPath $stubController -Value '@exit /b 3' -Encoding Ascii
+    $previousExitExists = Test-Path -Path 'Variable:global:LASTEXITCODE'
+    if ($previousExitExists) { $savedExitCode = $global:LASTEXITCODE }
+    try {
+        Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+        $resolveResult = & $cleanModule {
+            param([string]$Controller)
+            $script:FswController = $Controller
+            Resolve-ForwardSlashWindowsTarget -Path '/'
+        } $stubController
+        Assert-Equal -Expected $null -Actual $resolveResult -Message 'missing JSON output falls back to native'
+        Assert-Equal -Expected $false -Actual (Test-Path -Path 'Variable:global:LASTEXITCODE') -Message 'Resolve-ForwardSlashWindowsTarget does not leak LASTEXITCODE'
+    } finally {
+        if ($previousExitExists) {
+            $global:LASTEXITCODE = $savedExitCode
+        } else {
+            Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
 } finally {
     Microsoft.PowerShell.Management\Set-Location -Path $originalLocation
     Remove-Module -Name ForwardSlashWindows -Force -ErrorAction SilentlyContinue

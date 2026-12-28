@@ -116,8 +116,8 @@ fn run(arguments: &[&str]) -> Result<(), AdapterError> {
     }
     let detail = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        fsw_core::decode_oem_bytes(&output.stdout),
+        fsw_core::decode_oem_bytes(&output.stderr)
     );
     Err(AdapterError::new(&format!(
         "registry update failed: {}",

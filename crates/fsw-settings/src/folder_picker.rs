@@ -5,8 +5,9 @@
 //! vtables, so the two vtables we touch are hand-declared. The slot order is
 //! the SDK's own `ShObjIdl_core.h` declaration order (`IFileDialog` methods
 //! verified slot-by-slot against it); unused slots are typed `*mut c_void`
-//! and never called. Everything runs on the UI thread, which reactor has
-//! already `CoInitializeEx`'d as STA.
+//! and never called. The dialog runs on a dedicated STA thread so its nested
+//! modal message loop can never re-enter `windows-reactor`'s `Component::update`
+//! borrow on the UI thread.
 
 use windows_sys::core::{GUID, PCWSTR, PWSTR};
 
@@ -166,15 +167,44 @@ pub(crate) fn current_process_window() -> isize {
     }
 }
 
-/// Opens the modal picker owned by this process's settings window. Returns the
-/// chosen filesystem folder, or `None` on cancel or any COM failure — a
-/// broken picker must never fabricate a root.
-pub fn pick_folder() -> Option<String> {
+/// Opens the modal picker owned by this process's settings window on a
+/// dedicated STA thread so the dialog's nested message loop never re-enters
+/// `windows-reactor`'s UI-thread drain borrow. Returns the chosen filesystem
+/// folder, or `None` on cancel or any COM failure — a broken picker must never
+/// fabricate a root.
+pub fn pick_folder_owned_by(parent_hwnd: isize) -> Option<String> {
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    {
+        std::thread::Builder::new()
+            .name("fsw-folder-picker".to_owned())
+            .spawn(move || pick_folder_sta(parent_hwnd))
+            .ok()
+            .and_then(|handle| handle.join().ok())
+            .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parent_hwnd;
+        None
+    }
+}
 
-        let parent: Hwnd = current_process_window() as Hwnd;
+#[cfg(windows)]
+fn pick_folder_sta(parent_hwnd: isize) -> Option<String> {
+    unsafe {
+        use windows_sys::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            CoCreateInstance, CoInitializeEx, CoUninitialize,
+        };
+
+        if CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        ) < 0
+        {
+            return None;
+        }
+        let parent: Hwnd = parent_hwnd as Hwnd;
         let mut dialog: *mut core::ffi::c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
             &CLSID_FILE_OPEN_DIALOG,
@@ -183,18 +213,17 @@ pub fn pick_folder() -> Option<String> {
             &IID_IFILE_OPEN_DIALOG,
             &raw mut dialog,
         );
-        if hr != S_OK || dialog.is_null() {
-            return None;
-        }
-        let result = run_dialog(dialog, parent);
-        // The vtable lives behind the same pointer; Release is slot 2.
-        let vtbl = (*dialog.cast::<*mut IFileDialogVtbl>()).cast::<IFileDialogVtbl>();
-        ((*vtbl).Release)(dialog);
+        let result = if hr == S_OK && !dialog.is_null() {
+            let result = run_dialog(dialog, parent);
+            // The vtable lives behind the same pointer; Release is slot 2.
+            let vtbl = (*dialog.cast::<*mut IFileDialogVtbl>()).cast::<IFileDialogVtbl>();
+            ((*vtbl).Release)(dialog);
+            result
+        } else {
+            None
+        };
+        CoUninitialize();
         result
-    }
-    #[cfg(not(windows))]
-    {
-        None
     }
 }
 

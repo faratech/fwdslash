@@ -15,6 +15,8 @@ pub mod update;
 pub use powershell_policy::{
     ExecutionPolicy, ProbeError, probe_windows_powershell, restricted_policy_message,
 };
+#[cfg(windows)]
+pub use settings_write::decode_oem_bytes;
 pub use settings_write::{
     WritePlan, delete_setting, set_setting_string, set_setting_u32, set_setting_u64,
     sync_settings_to_real_hive, write_plan,

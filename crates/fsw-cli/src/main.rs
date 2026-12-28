@@ -522,8 +522,23 @@ fn show_bare_slash_state() -> i32 {
     0
 }
 
-fn set_bare_slash(default_mode: bool, pinned: &str, root: Option<&str>) -> i32 {
-    if default_mode && !pinned.is_empty() && !is_registered_distribution(pinned) {
+fn should_validate_pinned_distribution(
+    default_mode: bool,
+    pinned: &str,
+    validate_pinned: bool,
+) -> bool {
+    validate_pinned && default_mode && !pinned.is_empty()
+}
+
+fn set_bare_slash(
+    default_mode: bool,
+    pinned: &str,
+    root: Option<&str>,
+    validate_pinned: bool,
+) -> i32 {
+    if should_validate_pinned_distribution(default_mode, pinned, validate_pinned)
+        && !is_registered_distribution(pinned)
+    {
         eprintln!("That WSL distribution is not registered.");
         return 1;
     }
@@ -666,11 +681,27 @@ fn root_distribution_hint(distributions: &[String]) -> String {
 /// path beginning with a backslash, and a leading colon is not legal in one.
 pub const SHELL_CD_NATIVE: &str = ":native";
 
+fn validate_cmd_cd_target(target: &str) -> Result<&str, &'static str> {
+    if target.contains(['"', '\r', '\n', '\0']) {
+        Err("That path contains characters cmd.exe cannot enter safely.")
+    } else {
+        Ok(target)
+    }
+}
+
 fn cmd_shell_cd(input: &str) -> i32 {
     match shell_target(input) {
         Ok(ShellTarget::Distribution { target } | ShellTarget::Folder { target }) => {
-            println!("{target}");
-            0
+            match validate_cmd_cd_target(&target) {
+                Ok(safe) => {
+                    println!("{safe}");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    1
+                }
+            }
         }
         Ok(ShellTarget::Root { distributions }) => {
             eprintln!("{}", root_distribution_hint(&distributions));
@@ -784,10 +815,12 @@ fn cmd_status(json: bool) -> i32 {
             distro_list.join(","),
             update::flavor_name(),
             fsw_core::update::read_auto_update_enabled(),
-            fsw_core::update::cached_update_tag().map_or_else(
-                || "null".to_string(),
-                |tag| format!("\"{}\"", json_escape(&tag))
-            ),
+            fsw_core::update::cached_offer()
+                .and_then(|offer| offer.label().map(str::to_owned))
+                .map_or_else(
+                    || "null".to_string(),
+                    |tag| format!("\"{}\"", json_escape(&tag)),
+                ),
             fsw_core::update::last_update_check()
                 .map_or_else(|| "null".to_string(), |value| value.to_string()),
         );
@@ -1467,11 +1500,11 @@ fn main() {
             } else {
                 let op = args[2].as_str();
                 if args.len() == 3 && op == "list" {
-                    set_bare_slash(false, "", None)
+                    set_bare_slash(false, "", None, false)
                 } else if args.len() == 3 && op == "default" {
-                    set_bare_slash(true, "", None)
+                    set_bare_slash(true, "", None, false)
                 } else if args.len() == 4 && op == "default" {
-                    set_bare_slash(true, &args[3], None)
+                    set_bare_slash(true, &args[3], None, true)
                 } else if args.len() == 3 && op == "root" {
                     // Root set/clear is orthogonal to the mode and the pin:
                     // preserve both, the way every other mutation preserves
@@ -1479,12 +1512,12 @@ fn main() {
                     let snap = Snapshot::current();
                     let default_mode = snap.bare_slash_mode == BareSlashMode::DefaultDistribution;
                     let pinned = snap.bare_slash_pinned.as_deref().unwrap_or("");
-                    set_bare_slash(default_mode, pinned, None)
+                    set_bare_slash(default_mode, pinned, None, false)
                 } else if args.len() == 4 && op == "root" {
                     let snap = Snapshot::current();
                     let default_mode = snap.bare_slash_mode == BareSlashMode::DefaultDistribution;
                     let pinned = snap.bare_slash_pinned.as_deref().unwrap_or("");
-                    set_bare_slash(default_mode, pinned, Some(&args[3]))
+                    set_bare_slash(default_mode, pinned, Some(&args[3]), false)
                 } else {
                     usage();
                     2
@@ -1749,5 +1782,39 @@ mod broadcast_tests {
     fn pause_aliases_need_their_bare_form() {
         assert!(!broadcasts_state_change("enable", 3));
         assert!(!broadcasts_state_change("disable", 3));
+    }
+
+    #[test]
+    fn cmd_cd_rejects_quotes_and_control_newlines() {
+        for bad in [
+            r#"\\wsl.localhost\Ubuntu\tmp\a"&calc&"#,
+            "\\\\wsl.localhost\\Ubuntu\\tmp\\a\nb",
+            "\\\\wsl.localhost\\Ubuntu\\tmp\\a\rb",
+            "\\\\wsl.localhost\\Ubuntu\\tmp\\a\0b",
+        ] {
+            assert!(super::validate_cmd_cd_target(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            r"\\wsl.localhost\Ubuntu\etc",
+            r"C:\code\a & b | c ^ d %PATH% [1]",
+        ] {
+            assert_eq!(super::validate_cmd_cd_target(ok), Ok(ok));
+        }
+    }
+
+    #[test]
+    fn bare_slash_pin_validation_only_runs_when_setting_a_pin() {
+        assert!(super::should_validate_pinned_distribution(
+            true, "Ubuntu", true
+        ));
+        assert!(!super::should_validate_pinned_distribution(
+            true,
+            "StaleDistro",
+            false
+        ));
+        assert!(!super::should_validate_pinned_distribution(true, "", true));
+        assert!(!super::should_validate_pinned_distribution(
+            false, "Ubuntu", true
+        ));
     }
 }

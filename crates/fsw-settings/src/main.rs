@@ -41,6 +41,7 @@ const IDI_FSW_APP: u16 = 101;
 /// carries the phrase, so it is also how the handler recognizes the one action
 /// that clears the pending folder selection.
 const ROOT_ACTION: &str = "Bare slash opens the chosen folder";
+const BROWSE_ROOT_ACTION: &str = "Choosing folder";
 
 /// The action phrase reserved for one step of the automatic adapter upgrade.
 /// `ControllerFinished` matches on it to advance the upgrade queue, so it never
@@ -533,6 +534,7 @@ enum Msg {
     RootTextChanged(String),
     ApplyRoot,
     BrowseRoot,
+    FolderPicked(Option<String>),
     /// A `fwdslash update check` finished. `explicit` marks the one the user
     /// pressed Check now for: that one always reports, while the launch check
     /// is silent unless it found something.
@@ -1197,16 +1199,31 @@ impl Component for SettingsModel {
                 if self.pending.is_some() {
                     return;
                 }
-                // Modal picker on the UI thread; it pumps its own messages.
-                let Some(path) = folder_picker::pick_folder() else {
+                let parent = folder_picker::current_process_window();
+                self.pending = Some(BROWSE_ROOT_ACTION);
+                context.spawn_background(move |_| {
+                    Msg::FolderPicked(folder_picker::pick_folder_owned_by(parent))
+                });
+            }
+            Msg::FolderPicked(picked) => {
+                self.pending = None;
+                let Some(path) = picked else {
                     return; // cancelled
                 };
                 self.root_draft
                     .edit(path.clone(), self.state.root.as_deref());
                 self.folder_selected = true;
-                if !is_valid_windows_root(&path)
-                    || Some(path.as_str()) == self.state.root.as_deref()
-                {
+                if !is_valid_windows_root(&path) {
+                    self.notice = Some(Notice::new(
+                        InfoBarSeverity::Error,
+                        "Could not set the folder root",
+                        "Use an absolute path like C:\\code or \\\\wsl.localhost\\Ubuntu\\home\\me.",
+                    ));
+                    self.notice_is_update = false;
+                    return;
+                }
+                if Some(path.as_str()) == self.state.root.as_deref() {
+                    self.root_draft.committed();
                     return;
                 }
                 self.start_controller(

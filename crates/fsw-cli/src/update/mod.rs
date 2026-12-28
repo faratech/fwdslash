@@ -1167,7 +1167,9 @@ fn install_github_bundle(options: &Options, folded: Option<String>) -> i32 {
     ) == Precheck::Defer
     {
         return Report::new("deferred", EXIT_AVAILABLE)
-            .available(fsw_core::update::cached_update_tag())
+            .available(
+                fsw_core::update::cached_offer().and_then(|offer| offer.label().map(str::to_owned)),
+            )
             .emit(options, folded);
     }
     let Some(helper) = helper::stage_helper() else {
@@ -1449,11 +1451,19 @@ fn store_keeps_watchdog(code: i32) -> bool {
 // Helper-only verbs
 // ---------------------------------------------------------------------------
 
+fn is_expected_store_product(product: &str) -> bool {
+    product == fsw_core::STORE_PRODUCT_ID
+}
+
 fn cmd_apply_store(options: &Options) -> i32 {
     let Some(product) = options.product.as_deref() else {
         eprintln!("usage: fwdslash update apply-store --product <id>");
         return EXIT_USAGE;
     };
+    if !is_expected_store_product(product) {
+        eprintln!("Refusing to apply an unrecognized Store product id.");
+        return EXIT_USAGE;
+    }
     let _com = ComScope::new();
     let policy = WaitPolicy::Background {
         ceiling: INSTALL_CEILING,

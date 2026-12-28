@@ -16,9 +16,16 @@ function Resolve-ForwardSlashWindowsTarget {
     # returns the kind, the target and the distribution list together. That
     # snapshot includes the global pause, so a paused product comes back as
     # kind:'native' and the module never opens the settings key itself (#135).
-    $previousExitCode = $global:LASTEXITCODE
+    $hasPreviousExitCode = Test-Path -Path 'Variable:global:LASTEXITCODE'
+    if ($hasPreviousExitCode) {
+        $previousExitCode = $global:LASTEXITCODE
+    }
     $output = & $script:FswController shell-resolve $Path 2>$null
-    $global:LASTEXITCODE = $previousExitCode
+    if ($hasPreviousExitCode) {
+        $global:LASTEXITCODE = $previousExitCode
+    } else {
+        Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+    }
     if (-not $output) {
         return $null
     }

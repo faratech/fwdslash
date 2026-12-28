@@ -71,6 +71,15 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [[ ! "$APP_ID" =~ ^[A-Z0-9]{12}$ ]]; then
+            echo "::error::Invalid Partner Center app ID '$APP_ID'. Expected 12 uppercase alphanumeric characters."
+            exit 1
+          fi
+          if [[ ! "$SUBMISSION_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid submission ID '$SUBMISSION_ID'. Expected a numeric Partner Center submission ID."
+            exit 1
+          fi
+
           for name in STORE_TENANT_ID STORE_CLIENT_ID STORE_CLIENT_SECRET; do
             if [ -z "${!name}" ]; then
               echo "::error::Missing Store credentials (resolved credential source: $CREDENTIAL_SOURCE): $name is empty. See docs/store-submission.md §1a."

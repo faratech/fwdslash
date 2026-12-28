@@ -588,11 +588,25 @@ pub struct Watchdog {
 
 #[cfg(windows)]
 impl Watchdog {
-    pub fn cancel(self) {
-        if let Some(name) = self.name {
+    pub fn cancel(mut self) {
+        if let Some(name) = self.name.take() {
             let _ = crate::scheduled_task::delete_task(&name);
         }
-        if let Some(lock) = self.lock {
+        if let Some(lock) = self.lock.take() {
+            lock.release();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        // Only a scheduled task owns its attempt lock beyond this process.
+        // `RelaunchMode::None` creates no task (`name: None`), so its lock
+        // must be released as soon as the in-process guard ends.
+        if self.name.is_none()
+            && let Some(lock) = self.lock.take()
+        {
             lock.release();
         }
     }
@@ -622,11 +636,7 @@ pub fn schedule_watchdog(
             lock: Some(lock),
         });
     }
-    let powershell = if mode == RelaunchMode::None {
-        None
-    } else {
-        Some(fsw_core::SystemBinary::PowerShell.path()?)
-    };
+    let powershell = Some(fsw_core::SystemBinary::PowerShell.path()?);
     let schtasks = fsw_core::SystemBinary::Schtasks.path()?;
     let (family, identity) = package_names();
     let name = task_name("watchdog");
@@ -1011,6 +1021,42 @@ mod attempt_lock_tests {
             std::fs::read_to_string(directory.0.join("update-attempt.lock"))
                 .unwrap_or_else(|error| panic!("foreign token: {error}")),
             "owner-b"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_inproc_watchdog_releases_lock_but_task_watchdog_keeps_it() {
+        let directory = directory("watchdog-drop");
+        let path = directory.0.join("update-attempt.lock");
+        let inproc_lock = AttemptLock::acquire_in(
+            &directory.0,
+            "inproc-owner",
+            Duration::from_secs(60),
+            &|_| true,
+        )
+        .unwrap_or_else(|| panic!("inproc lock"));
+        let inproc = super::Watchdog {
+            name: None,
+            lock: Some(inproc_lock),
+        };
+        assert!(path.exists());
+        drop(inproc);
+        assert!(!path.exists(), "inproc watchdog must release lock on drop");
+
+        let task_lock =
+            AttemptLock::acquire_in(&directory.0, "task-owner", Duration::from_secs(60), &|_| {
+                true
+            })
+            .unwrap_or_else(|| panic!("task lock"));
+        let task_watchdog = super::Watchdog {
+            name: Some("fwdslash-update-watchdog-0-0".to_owned()),
+            lock: Some(task_lock),
+        };
+        drop(task_watchdog);
+        assert!(
+            path.exists(),
+            "task-backed watchdog must keep lock across process exit"
         );
     }
 }

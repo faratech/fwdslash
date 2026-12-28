@@ -120,10 +120,11 @@ fn process_image_path(process_id: u32) -> Option<String> {
     }
 }
 
-fn app_path_registration(executable: &str) -> Option<String> {
+fn app_path_registrations(executable: &str) -> Vec<String> {
     let subkey = to_wide(&format!(
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{executable}"
     ));
+    let mut registrations = Vec::new();
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         unsafe {
             let mut bytes = 0u32;
@@ -150,11 +151,11 @@ fn app_path_registration(executable: &str) -> Option<String> {
                 &raw mut bytes,
             );
             if status == 0 {
-                return Some(from_wide(&value));
+                registrations.push(from_wide(&value));
             }
         }
     }
-    None
+    registrations
 }
 
 fn normalized_path(value: &str) -> String {
@@ -170,12 +171,20 @@ pub fn registered_path_matches(process_path: &str, registration: &str) -> bool {
     normalized_path(process_path) == normalized_path(registration)
 }
 
+/// Checks every hive's App Paths registration so a stale per-user entry in
+/// `HKCU` cannot shadow a valid system-wide `HKLM` install.
+pub fn any_registered_path_matches(process_path: &str, registrations: &[String]) -> bool {
+    registrations
+        .iter()
+        .any(|registration| registered_path_matches(process_path, registration))
+}
+
 fn registered_browser_family(process_id: u32) -> Option<BrowserFamily> {
     let path = process_image_path(process_id)?;
     let executable = Path::new(&path).file_name()?.to_str()?;
     let family = family_for_executable(executable)?;
-    let registration = app_path_registration(executable)?;
-    registered_path_matches(&path, &registration).then_some(family)
+    let registrations = app_path_registrations(executable);
+    any_registered_path_matches(&path, &registrations).then_some(family)
 }
 
 fn is_observed_chromium_omnibox(element: &IUIAutomationElement) -> bool {
@@ -498,9 +507,9 @@ pub fn plain_browser_enter_is_safe(foreground: HWND) -> bool {
 mod tests {
     use super::{
         BrowserFamily, FocusEligibility, OBSERVED_BRAVE_PROFILE, OBSERVED_CHROMIUM_PROFILE,
-        OBSERVED_GECKO_PROFILE, StructuralNode, control_view_chain_is_browser_chrome,
-        family_for_executable, observed_brave_omnibox_chain, observed_gecko_urlbar_chain,
-        registered_path_matches, transaction_is_allowed,
+        OBSERVED_GECKO_PROFILE, StructuralNode, any_registered_path_matches,
+        control_view_chain_is_browser_chrome, family_for_executable, observed_brave_omnibox_chain,
+        observed_gecko_urlbar_chain, registered_path_matches, transaction_is_allowed,
     };
     use windows::Win32::UI::Accessibility::{
         UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_ToolBarControlTypeId,
@@ -702,5 +711,19 @@ mod tests {
             native_window: 0,
         }];
         assert!(!control_view_chain_is_browser_chrome(&no_window, 44, 99));
+    }
+
+    #[test]
+    fn stale_hkcu_app_path_does_not_shadow_matching_hklm_registration() {
+        let system_chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let stale_and_valid = vec![
+            r"C:\Users\me\AppData\Local\OldChrome\chrome.exe".to_owned(),
+            system_chrome.to_owned(),
+        ];
+        assert!(any_registered_path_matches(system_chrome, &stale_and_valid));
+        assert!(!any_registered_path_matches(
+            r"C:\Temp\chrome.exe",
+            &stale_and_valid
+        ));
     }
 }

@@ -362,7 +362,7 @@ mod imp {
             std::thread::sleep(REG_POLL);
         }
         let bytes = reader.join().ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(super::decode_oem_bytes(&bytes))
     }
 
     fn settings_key_argument() -> String {
@@ -654,9 +654,61 @@ pub fn sync_settings_to_real_hive() -> bool {
     }
 }
 
+/// Decodes bytes emitted by console tools such as `reg.exe` using the system
+/// OEM code page (`CP_OEMCP`), falling back to lossy UTF-8 only on conversion
+/// failure.
+#[cfg(windows)]
+#[must_use]
+pub fn decode_oem_bytes(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let Ok(length) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let needed = unsafe {
+        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let Ok(wide_len) = usize::try_from(needed) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let mut wide = vec![0u16; wide_len];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let Ok(written_len) = usize::try_from(written) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    String::from_utf16_lossy(wide.get(..written_len).unwrap_or(&wide))
+}
+
 #[cfg(all(test, windows))]
 mod inventory_tests {
-    use super::{SYNCED_DWORDS, SYNCED_QWORDS, SYNCED_STRINGS};
+    use super::{SYNCED_DWORDS, SYNCED_QWORDS, SYNCED_STRINGS, decode_oem_bytes};
+
+    #[test]
+    fn decode_oem_bytes_handles_empty_and_ascii() {
+        assert_eq!(decode_oem_bytes(b""), "");
+        assert_eq!(
+            decode_oem_bytes(b"C:\\Users\\demo\\code"),
+            r"C:\Users\demo\code"
+        );
+    }
 
     /// Issue #120 item 7: the sync inventory and the values the product owns
     /// are two statements of one fact, and a new setting that misses the first

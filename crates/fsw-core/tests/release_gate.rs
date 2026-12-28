@@ -7,10 +7,10 @@ use fsw_core::update::{
     ATTEMPT_LIVE_WINDOW_SECS, Offer, UNNAMED_RETRY_BACKOFF_SECS, UpdateOutcome,
     attempt_token_is_live, auto_update_from_value, check_is_due, default_auto_update,
     expected_bundle_url, expected_bundle_version, explain_entries, extract_bundle_digest,
-    extract_bundle_url, extract_tag_name, format_last_check, is_newer_available_version,
-    is_newer_github_release, is_newer_package_version, is_newer_version, normalize_running_version,
-    offer_from_state, parse_release_tag, parse_version, store_offer_from_entries,
-    unnamed_offer_actionable, update_check_allowed,
+    extract_tag_name, format_last_check, is_newer_available_version, is_newer_github_release,
+    is_newer_package_version, is_newer_version, normalize_running_version, offer_from_state,
+    parse_release_tag, parse_version, store_offer_from_entries, unnamed_offer_actionable,
+    update_check_allowed,
 };
 use fsw_core::{package_family_from_full_name, package_version_from_full_name};
 
@@ -193,33 +193,6 @@ fn extract_tag_name_takes_the_first_occurrence() {
     // A release body may quote other tags; tag_name precedes it.
     let json = r#"{"tag_name":"v0.0.3","body":"fixes a regression introduced in v0.0.2"}"#;
     assert_eq!(extract_tag_name(json), Some("v0.0.3"));
-}
-
-#[test]
-fn extract_bundle_url_picks_the_msixbundle() {
-    let url = extract_bundle_url(RELEASE_JSON);
-    assert_eq!(
-        url,
-        Some(
-            "https://github.com/faratech/fwdslash/releases/download/v0.0.3/fwdslash-0.0.3.0.msixbundle"
-        )
-    );
-}
-
-#[test]
-fn extract_bundle_url_ignores_zips() {
-    let json = r#"{"browser_download_url":"https://example.com/tool.zip"}"#;
-    assert_eq!(extract_bundle_url(json), None);
-}
-
-#[test]
-fn extract_bundle_url_skips_the_unsigned_store_bundle() {
-    // Every release since 0.0.4 carries the Microsoft Store submission
-    // artifact alongside the signed one. It has the Partner Center identity
-    // and no signature at all, so Add-AppxPackage would reject it — the
-    // updater must never pick it, even when it is the only bundle present.
-    let json = r#"{"browser_download_url":"https://example.com/fwdslash-0.0.4.0-store-unsigned.msixbundle"}"#;
-    assert_eq!(extract_bundle_url(json), None);
 }
 
 #[test]

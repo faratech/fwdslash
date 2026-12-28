@@ -47,13 +47,14 @@ use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE, VK_RETURN,
+    GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD,
@@ -72,8 +73,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
     WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 const MUTEX_NAME: &str = "Local\\ForwardSlashWindows.Broker";
@@ -632,11 +633,49 @@ fn process_integrity_level(process: HANDLE) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
 fn canonical_image_ends_with(image: &str, suffix: &str) -> bool {
     image
         .replace('/', "\\")
         .to_ascii_lowercase()
         .ends_with(suffix)
+}
+
+fn normalize_canonical_image_path(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn canonical_image_equals(image: &str, expected: &str) -> bool {
+    eq_ignore_case(
+        &normalize_canonical_image_path(image),
+        &normalize_canonical_image_path(expected),
+    )
+}
+
+fn expected_explorer_image() -> Option<&'static str> {
+    static EXPECTED: OnceLock<Option<String>> = OnceLock::new();
+    EXPECTED
+        .get_or_init(|| {
+            let mut buf = [0u16; 512];
+            let capacity = u32::try_from(buf.len()).ok()?;
+            let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), capacity) };
+            if len == 0 || len >= capacity {
+                return None;
+            }
+            let dir = from_u16_slice(buf.get(..usize::try_from(len).ok()?)?);
+            let candidate = std::path::PathBuf::from(dir).join("explorer.exe");
+            Some(
+                std::fs::canonicalize(&candidate)
+                    .unwrap_or(candidate)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .as_deref()
 }
 
 /// Captures the process facts that make an HWND meaningful. Surface family is
@@ -725,15 +764,11 @@ fn attest_foreground_surface(foreground: HWND) -> Option<TrustedSurface> {
         eq_ignore_case(&class, "CabinetWClass") || eq_ignore_case(&class, "ExploreWClass");
     let is_dialog = eq_ignore_case(&class, "#32770");
     let is_core_window = eq_ignore_case(&class, "Windows.UI.Core.CoreWindow");
-    let kind = if is_explorer_window
-        && canonical_image_ends_with(&image, "\\windows\\explorer.exe")
-        && equal_integrity(integrity_level)
-    {
+    let is_system_explorer =
+        expected_explorer_image().is_some_and(|expected| canonical_image_equals(&image, expected));
+    let kind = if is_explorer_window && is_system_explorer && equal_integrity(integrity_level) {
         SurfaceKind::Explorer
-    } else if is_dialog
-        && canonical_image_ends_with(&image, "\\windows\\explorer.exe")
-        && equal_integrity(integrity_level)
-    {
+    } else if is_dialog && is_system_explorer && equal_integrity(integrity_level) {
         SurfaceKind::Run
     } else if is_dialog && equal_integrity(integrity_level) && dialog_has_path_control(foreground) {
         SurfaceKind::CommonDialog
@@ -1664,6 +1699,13 @@ fn capture_stable_browser_input(
     }
 }
 
+fn browser_replay_value_matches(expected_value: Option<&str>, current_value: Option<&str>) -> bool {
+    match expected_value {
+        Some(expected) => current_value == Some(expected),
+        None => true,
+    }
+}
+
 fn replay_browser_enter_if_current(
     automation: &IUIAutomation,
     surface: &TrustedSurface,
@@ -1700,13 +1742,18 @@ fn replay_browser_enter_if_current(
         log_diagnostic("event=browser_enter_dropped_replacement_unverified");
         return;
     };
-    let Some(value) = read_focused_value(&current) else {
-        log_diagnostic("event=browser_enter_dropped_replacement_value_unavailable");
-        return;
-    };
+    if let Some(expected) = expected_value {
+        let Some(value) = read_focused_value(&current) else {
+            log_diagnostic("event=browser_enter_dropped_replacement_value_unavailable");
+            return;
+        };
+        if !browser_replay_value_matches(Some(expected), Some(&value)) {
+            log_diagnostic("event=browser_enter_dropped_transaction_changed");
+            return;
+        }
+    }
     if profile != expected_profile
         || unsafe { GetForegroundWindow() } != surface.foreground
-        || expected_value.is_some_and(|expected| expected != value)
         || generation != KEYDOWN_GENERATION.load(Ordering::Acquire)
         || !surface_is_current(surface)
     {
@@ -1950,6 +1997,19 @@ fn input_can_drive_broker(flags: u32) -> bool {
     flags & LLKHF_LOWER_IL_INJECTED == 0
 }
 
+const fn is_modified_enter_message(wparam: WPARAM, any_modifier_down: bool) -> bool {
+    wparam == WM_SYSKEYDOWN as usize || any_modifier_down
+}
+
+fn enter_modifier_held(wparam: WPARAM) -> bool {
+    let any_modifier_down = unsafe {
+        [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|key| (GetAsyncKeyState(i32::from(*key)) & i16::MIN) != 0)
+    };
+    is_modified_enter_message(wparam, any_modifier_down)
+}
+
 /// Cheap gate inside the hook: only these window classes can ever attest to a
 /// trusted surface, and reading a class is a fixed-size read of the calling
 /// process's own memory. Everything else — Notepad, terminals, games — skips
@@ -2019,6 +2079,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
         } else {
             unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
         };
+    }
+
+    if enter_modifier_held(wparam) {
+        return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
     }
 
     let foreground = unsafe { GetForegroundWindow() };
@@ -3103,7 +3167,7 @@ fn should_balloon_install_failure(consecutive_failures: u32, store_flavor: bool)
 /// The dedupe key is whatever `cached_update_tag()` holds *now* — the value the
 /// CLI just wrote — so a second update replacing the first is announced again.
 fn notify_update_once(message: &str, flags: u32) {
-    let tag = update::cached_update_tag();
+    let tag = update::cached_offer().and_then(|offer| offer.label().map(str::to_owned));
     let Ok(mut notified) = UPDATE_NOTIFIED_TAG.lock() else {
         return;
     };
@@ -4838,5 +4902,53 @@ mod tests {
         let original = 101isize as HWND;
         assert!(request_target_is_current(original, original));
         assert!(!request_target_is_current(original, 202isize as HWND));
+    }
+
+    #[test]
+    fn modified_enter_passes_straight_through() {
+        assert!(!super::is_modified_enter_message(0x0100, false));
+        assert!(super::is_modified_enter_message(
+            super::WM_SYSKEYDOWN as usize,
+            false
+        ));
+        assert!(super::is_modified_enter_message(0x0100, true));
+    }
+
+    #[test]
+    fn browser_replay_allows_empty_omnibox_only_when_no_value_was_captured() {
+        assert!(super::browser_replay_value_matches(None, None));
+        assert!(super::browser_replay_value_matches(None, Some("anything")));
+        assert!(super::browser_replay_value_matches(
+            Some("file:///C:/"),
+            Some("file:///C:/")
+        ));
+        assert!(!super::browser_replay_value_matches(
+            Some("file:///C:/"),
+            None
+        ));
+        assert!(!super::browser_replay_value_matches(
+            Some("file:///C:/"),
+            Some("https://example.test")
+        ));
+    }
+
+    #[test]
+    fn explorer_image_match_requires_exact_system_root_path() {
+        assert!(super::canonical_image_equals(
+            r"\\?\C:\Windows\explorer.exe",
+            r"C:\Windows\explorer.exe"
+        ));
+        assert!(super::canonical_image_equals(
+            r"c:/windows/explorer.exe",
+            r"\\?\C:\Windows\explorer.exe"
+        ));
+        assert!(!super::canonical_image_equals(
+            r"\\?\D:\Windows\explorer.exe",
+            r"C:\Windows\explorer.exe"
+        ));
+        assert!(!super::canonical_image_equals(
+            r"\\?\C:\Users\me\Windows\explorer.exe",
+            r"C:\Windows\explorer.exe"
+        ));
     }
 }
